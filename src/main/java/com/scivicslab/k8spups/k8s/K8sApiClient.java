@@ -1998,14 +1998,7 @@ public class K8sApiClient {
             .endMetadata()
             .withNewSpec()
                 .withAutomountServiceAccountToken(false)
-                .withNewSecurityContext()
-                    .withRunAsNonRoot(plugin.runAsNonRoot())
-                    .withRunAsUser(runAsUid)
-                    .withRunAsGroup(runAsGid)
-                    .withFsGroup(runAsGid)
-                    .withSupplementalGroups(datasetSupplementalGroups(info))
-                    .withNewSeccompProfile().withType(plugin.seccompProfileType()).endSeccompProfile()
-                .endSecurityContext()
+                .withSecurityContext(podSecurityContext(plugin, runAsUid, runAsGid, datasetSupplementalGroups(info)))
                 .withAffinity(buildNodeAffinity())
                 .addNewContainer()
                     .withName("tool")
@@ -2036,6 +2029,25 @@ public class K8sApiClient {
         }
 
         return podBuilder.build();
+    }
+
+    /**
+     * The security context of a tool Pod. The kubelet changes the group of the volumes to {@code fsGroup} only when the
+     * root of a volume does not have it yet ({@code OnRootMismatch}). With the default ({@code Always}) it walks the whole
+     * of the user's storage at every start; on a007 an entry that went away during the walk failed the mount, and every
+     * retry made the Lustre CSI driver bind-mount the volume again, which left the Pod in Terminating for good.
+     */
+    static io.fabric8.kubernetes.api.model.PodSecurityContext podSecurityContext(ToolPlugin plugin, Long runAsUid,
+            Long runAsGid, List<Long> supplementalGroups) {
+        return new io.fabric8.kubernetes.api.model.PodSecurityContextBuilder()
+            .withRunAsNonRoot(plugin.runAsNonRoot())
+            .withRunAsUser(runAsUid)
+            .withRunAsGroup(runAsGid)
+            .withFsGroup(runAsGid)
+            .withFsGroupChangePolicy(runAsGid == null ? null : "OnRootMismatch")
+            .withSupplementalGroups(supplementalGroups)
+            .withNewSeccompProfile().withType(plugin.seccompProfileType()).endSeccompProfile()
+            .build();
     }
 
     static final String S3_VOLUME = "s3-datasets";
