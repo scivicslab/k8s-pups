@@ -384,6 +384,17 @@ public class K8sPupsActorSystem {
 
             // The billing record of a session whose Pod is gone is closed here, at the last time it was seen alive: the
             // Pod ended while no controller was watching it. The sessions just taken over keep their open records.
+            // The audit trail gets the stops of those sessions first: they are found by their billing records being open.
+            ActorRef<com.scivicslab.k8spups.dataset.DatasetService> datasets = getDatasetManager();
+            if (datasets != null) {
+                try {
+                    int stops = datasets.ask(d -> d.auditStopsOfSessionsEndedUnwatched(takenOver,
+                        com.scivicslab.k8spups.usage.PodUsageService.REASON_CONTROLLER_LOST)).get(30, TimeUnit.SECONDS);
+                    if (stops > 0) LOG.info("Audit trail: " + stops + " stop(s) of sessions that ended unwatched recorded");
+                } catch (Exception e) {
+                    LOG.warning("Audit trail: the stops of the sessions that ended unwatched were not recorded: " + e.getMessage());
+                }
+            }
             ActorRef<com.scivicslab.k8spups.usage.PodUsageService> usage =
                 actorSystem.getActor(com.scivicslab.k8spups.usage.PodUsageService.ACTOR_NAME);
             if (usage != null) usage.tell(u -> u.endOpenExcept(takenOver));

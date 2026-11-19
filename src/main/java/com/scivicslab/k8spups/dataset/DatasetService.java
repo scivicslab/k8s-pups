@@ -307,9 +307,60 @@ public class DatasetService {
         auditSession("session.start", s, "");
     }
 
-    /** Records that a session that mounted datasets ended, and why. */
-    public void auditSessionStop(SessionMounts s, String reason) {
-        auditSession("session.stop", s, reason);
+    /**
+     * Records that a session ended, and why: one {@code session.stop} for each {@code session.start} of the session that
+     * has no stop yet. The datasets are read from the audit trail, not from the Session, because a Session that the
+     * controller took over after a restart does not know what its Pod mounted. A session without datasets has no start
+     * rows and gets no stop rows.
+     */
+    public void auditSessionStop(String sessionId, String reason) {
+        if (!isAvailable()) return;
+        try {
+            writeStops(repository.sessionAuditRows(sessionId), reason);
+        } catch (RuntimeException e) {
+            LOG.warning("The stop of session " + sessionId + " was not recorded in the audit trail: " + e.getMessage());
+        }
+    }
+
+    /**
+     * Records the stop of the sessions that ended while no controller was watching: those whose billing record is still
+     * open and whose Pod this controller did not take over. Must run before those billing records are closed.
+     *
+     * @return how many stop rows were written
+     */
+    public int auditStopsOfSessionsEndedUnwatched(Set<String> takenOverSessionIds, String reason) {
+        if (!isAvailable()) return 0;
+        try {
+            return writeStops(repository.sessionAuditRowsOfOpenUsageExcept(takenOverSessionIds), reason);
+        } catch (RuntimeException e) {
+            LOG.warning("The stops of the sessions that ended unwatched were not recorded in the audit trail: "
+                + e.getMessage());
+            return 0;
+        }
+    }
+
+    private int writeStops(List<DatasetRepository.SessionAuditRow> rows, String reason) {
+        List<DatasetRepository.SessionAuditRow> open = startsWithoutStop(rows);
+        for (DatasetRepository.SessionAuditRow s : open) {
+            String detail = s.dataset() == null ? ("files granted one by one " + reason).strip() : reason;
+            repository.addAudit("session.stop", "controller", s.user(), s.sessionId(), s.podName(), s.tool(),
+                s.dataset(), detail);
+        }
+        return open.size();
+    }
+
+    /**
+     * The {@code session.start} rows that no {@code session.stop} row of the same session and dataset (null: the
+     * file-level view) follows, in the order of the rows.
+     */
+    static List<DatasetRepository.SessionAuditRow> startsWithoutStop(List<DatasetRepository.SessionAuditRow> rows) {
+        Map<List<String>, DatasetRepository.SessionAuditRow> open = new java.util.LinkedHashMap<>();
+        for (DatasetRepository.SessionAuditRow r : rows) {
+            List<String> key = java.util.Arrays.asList(r.sessionId(), r.dataset());
+            if ("session.start".equals(r.eventType())) open.putIfAbsent(key, r);
+            else if ("session.stop".equals(r.eventType())) open.remove(key);
+        }
+        return List.copyOf(open.values());
     }
 
     private void auditSession(String type, SessionMounts s, String detail) {

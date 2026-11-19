@@ -12,6 +12,7 @@ import java.sql.SQLException;
 import java.sql.Timestamp;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
 import java.util.Set;
 import java.util.TreeSet;
@@ -294,6 +295,36 @@ public class DatasetRepository {
                 ps.setString(5, podName); ps.setString(6, tool); ps.setString(7, dataset);
                 ps.setString(8, detail == null ? "" : detail);
             });
+    }
+
+    /** A {@code session.start} or {@code session.stop} row of the audit trail ({@code dataset} null: the file-level view). */
+    public record SessionAuditRow(String eventType, String user, String sessionId, String podName, String tool,
+                                  String dataset) {}
+
+    private static final String SESSION_AUDIT_ROWS = "SELECT event_type, user_name, session_id, pod_name, tool, dataset "
+        + "FROM audit_event WHERE event_type IN ('session.start', 'session.stop') AND ";
+
+    /** The {@code session.start} and {@code session.stop} rows of one session, oldest first. */
+    public List<SessionAuditRow> sessionAuditRows(String sessionId) {
+        return query(SESSION_AUDIT_ROWS + "session_id = ? ORDER BY id",
+            ps -> ps.setString(1, sessionId), DatasetRepository::sessionAuditRow);
+    }
+
+    /**
+     * The {@code session.start} and {@code session.stop} rows of the sessions whose billing record ({@code pod_usage}) is
+     * still open and that are not in {@code except}, oldest first. Read when the controller starts, before those billing
+     * records are closed: they are the sessions that ended while no controller was watching.
+     */
+    public List<SessionAuditRow> sessionAuditRowsOfOpenUsageExcept(Collection<String> except) {
+        return query(SESSION_AUDIT_ROWS + "session_id IN (SELECT session_id FROM pod_usage "
+                + "WHERE ended_at IS NULL AND NOT (session_id = ANY(?))) ORDER BY id",
+            ps -> ps.setArray(1, ps.getConnection().createArrayOf("text", except.toArray())),
+            DatasetRepository::sessionAuditRow);
+    }
+
+    private static SessionAuditRow sessionAuditRow(ResultSet rs) throws SQLException {
+        return new SessionAuditRow(rs.getString(1), rs.getString(2), rs.getString(3), rs.getString(4), rs.getString(5),
+            rs.getString(6));
     }
 
     /** The audit trail, newest first; each filter that is not empty must match (user, dataset and type exactly). */
