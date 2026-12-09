@@ -557,16 +557,14 @@ public class SessionManager {
         destroySession(self, sessionId, "stopped by the user");
     }
 
-    /** Records in the audit trail that a session that mounted datasets ended, and why. */
-    private void auditSessionStop(ActorRef<SessionManager> self, ActorRef<Session> ref, String reason) {
+    /**
+     * Records in the audit trail that a session ended, and why. The datasets come from the session's start rows in the
+     * audit trail, so a session restored after a controller restart gets its stops too.
+     */
+    private void auditSessionStop(ActorRef<SessionManager> self, String sessionId, String reason) {
         ActorRef<DatasetService> datasets = self.system().getActor(DatasetService.ACTOR_NAME);
         if (datasets == null) return;
-        try {
-            DatasetService.SessionMounts mounts = ref.ask(Session::getMounts).get();
-            if (!mounts.datasets().isEmpty() || mounts.fileView()) datasets.tell(d -> d.auditSessionStop(mounts, reason));
-        } catch (Exception e) {
-            LOG.warning("Audit of the stop of " + ref.getName() + " failed: " + e.getMessage());
-        }
+        datasets.tell(d -> d.auditSessionStop(sessionId, reason));
     }
 
     private void auditSessionStart(ActorRef<SessionManager> self, ActorRef<Session> ref) {
@@ -583,7 +581,7 @@ public class SessionManager {
     public void destroySession(ActorRef<SessionManager> self, String sessionId, String reason) {
         ActorRef<Session> ref = session(self, sessionId);
         if (ref != null) {
-            auditSessionStop(self, ref, reason);
+            auditSessionStop(self, sessionId, reason);
             try {
                 // Wait for stop() to complete before closing the actor
                 ref.tell(sa -> sa.stop(reason)).get();
