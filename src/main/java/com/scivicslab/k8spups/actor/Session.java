@@ -299,6 +299,12 @@ public class Session {
         return reason;
     }
 
+    /** Puts the session in READY with the given last use, without a Pod: lets a test reach the idle check without a cluster. */
+    void readyWithLastAccess(Instant lastUse) {
+        state = SessionState.READY;
+        lastAccessTime = lastUse;
+    }
+
     /** When the user last used the session. */
     Instant lastAccess() {
         return lastAccessTime;
