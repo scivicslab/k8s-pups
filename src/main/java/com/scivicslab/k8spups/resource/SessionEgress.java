@@ -1,6 +1,9 @@
 package com.scivicslab.k8spups.resource;
 
+import com.scivicslab.k8spups.actor.K8sPupsActorSystem;
+import com.scivicslab.k8spups.actor.SessionEgressMeter;
 import com.scivicslab.k8spups.dataset.DatasetRepository;
+import com.scivicslab.pojoactor.core.ActorRef;
 
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
@@ -8,8 +11,7 @@ import jakarta.inject.Inject;
 import org.eclipse.microprofile.config.inject.ConfigProperty;
 
 import java.util.Locale;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.LongAdder;
+import java.util.concurrent.CompletableFuture;
 import java.util.logging.Logger;
 
 /**
@@ -43,16 +45,45 @@ public class SessionEgress {
     @Inject
     DatasetRepository audit;
 
-    private final ConcurrentHashMap<String, LongAdder> sent = new ConcurrentHashMap<>();
+    @Inject
+    K8sPupsActorSystem actorSystem;
 
-    /** The bytes sent to the browser so far in the session: add what is sent to it. */
-    public LongAdder counter(String sessionId) {
-        return sent.computeIfAbsent(sessionId, id -> new LongAdder());
+    /** The actor that holds the bytes each session has sent. */
+    public ActorRef<SessionEgressMeter> meter() {
+        return actorSystem.getEgressMeter();
     }
 
-    /** @return true when the session has already sent its limit */
+    /**
+     * Adds bytes sent to the browser in an HTTP response and returns the session's total. Waits for the meter actor, so
+     * call it from a worker or virtual thread, not from an event loop.
+     */
+    public long addSent(String sessionId, long bytes) {
+        return meter().ask(m -> m.addSent(sessionId, bytes)).join();
+    }
+
+    /** The bytes the session has sent to the browser so far. Waits for the meter actor. */
+    public long sent(String sessionId) {
+        return meter().ask(m -> m.sent(sessionId)).join();
+    }
+
+    /** @return true when the session has already sent its limit. Waits for the meter actor. */
     public boolean overSessionLimit(String sessionId) {
-        return exceeds(maxSessionBytes, counter(sessionId).sum());
+        return sessionLimitReached(sent(sessionId));
+    }
+
+    /** As {@link #overSessionLimit(String)}, without waiting: the answer arrives as the future completes. */
+    public CompletableFuture<Boolean> overSessionLimitLater(String sessionId) {
+        return meter().ask(m -> m.sent(sessionId)).thenApply(this::sessionLimitReached);
+    }
+
+    /** @return true when {@code sentSoFar} bytes are over the limit of one session */
+    public boolean sessionLimitReached(long sentSoFar) {
+        return exceeds(maxSessionBytes, sentSoFar);
+    }
+
+    /** The limit of one session, in bytes; 0 or less is off. The meter closes the WebSockets of a session over it. */
+    public long maxSessionBytes() {
+        return maxSessionBytes;
     }
 
     /**
@@ -62,7 +93,7 @@ public class SessionEgress {
      * @return why the response is refused, or null when it may be sent
      */
     public String refusalFor(String sessionId, String contentDisposition, long contentLength, boolean eventStream) {
-        return refusal(rejectAttachment, maxResponseBytes, maxSessionBytes, counter(sessionId).sum(),
+        return refusal(rejectAttachment, maxResponseBytes, maxSessionBytes, sent(sessionId),
             contentDisposition, contentLength, eventStream);
     }
 

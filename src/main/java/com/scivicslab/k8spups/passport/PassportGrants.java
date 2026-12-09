@@ -6,7 +6,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.HashMap;
 import java.util.logging.Logger;
 
 /**
@@ -20,6 +20,9 @@ import java.util.logging.Logger;
  * <p>The Visas can also be <b>supplied</b> by the caller (see {@link #supply}): the controller takes them from the
  * UserInfo response of the user's login and hands them over when the user starts a tool. A supplied result holds
  * until the earliest expiry of its Visas or until the next supply for the user. The datasets of both ways are added.
+ *
+ * <p>Not thread-safe by itself: the {@code DatasetService} actor owns the one instance, and every call comes through
+ * that actor's message loop.
  */
 public final class PassportGrants {
 
@@ -40,8 +43,8 @@ public final class PassportGrants {
     private final String datasetPrefix;
     private final long cacheSeconds;
     private final Clock clock;
-    private final Map<String, Entry> cache = new ConcurrentHashMap<>();
-    private final Map<String, Entry> supplied = new ConcurrentHashMap<>();
+    private final Map<String, Entry> cache = new HashMap<>();
+    private final Map<String, Entry> supplied = new HashMap<>();
 
     /** The decision about one Visa: what it says, whether it was accepted, and why. */
     public record Decision(String visa, boolean accepted, String reason) {
@@ -56,9 +59,9 @@ public final class PassportGrants {
                               Set<String> trustedSources, String passportUrl, long cacheSeconds) {
     }
 
-    private final Map<String, Diagnosis> lastDiagnosis = new ConcurrentHashMap<>();
-    private volatile Description description;
-    private volatile PassportSource previewSource;
+    private final Map<String, Diagnosis> lastDiagnosis = new HashMap<>();
+    private Description description;
+    private PassportSource previewSource;
 
     /**
      * Sets where {@link #preview} reads the Passport of a user: the Visa issuer, whichever way the Visas reach the

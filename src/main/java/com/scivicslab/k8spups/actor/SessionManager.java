@@ -622,6 +622,15 @@ public class SessionManager {
         return result;
     }
 
+    /** A user's sessions and the tools that can be started, read in one message. */
+    public record SessionsAndTools(List<SessionStatus> sessions, List<ToolPlugin> tools) {
+    }
+
+    /** The user's sessions and the available tools, in one answer, so that a caller needs one {@code ask}. */
+    public SessionsAndTools getSessionsAndTools(ActorRef<SessionManager> self, String userId) {
+        return new SessionsAndTools(getUserSessions(self, userId), listAvailableTools());
+    }
+
     /** The status of every session of every user (for the administrators). */
     public List<SessionStatus> getAllSessions(ActorRef<SessionManager> self) {
         List<CompletableFuture<SessionStatus>> futures = new ArrayList<>();
@@ -683,6 +692,20 @@ public class SessionManager {
      * results. Sessions that should stop are destroyed via destroySession().
      */
     public void checkIdleSessions(ActorRef<SessionManager> self) {
+        // The users of WebSocket tools show their use to the egress meter, not to the sessions: tell each session when
+        // its user last used it, before the sessions are asked whether they have been idle too long.
+        ActorRef<SessionEgressMeter> meter = self.system().getActor(SessionEgressMeter.ACTOR_NAME);
+        if (meter != null) {
+            try {
+                Map<String, java.time.Instant> usedAt = meter.ask(SessionEgressMeter::lastBrowserUses).get();
+                for (ActorRef<Session> ref : sessions(self)) {
+                    java.time.Instant at = usedAt.get(sessionIdOf(ref));
+                    if (at != null) ref.tell(sa -> sa.touchAt(at));
+                }
+            } catch (Exception e) {
+                LOG.warning("Could not read when the sessions were last used: " + e.getMessage());
+            }
+        }
         // Fire all ask() calls in parallel — each ask is queued in its Session's mailbox
         Map<String, CompletableFuture<String>> futures = new HashMap<>();
         Map<String, CompletableFuture<Boolean>> podsDeletedByOthers = new HashMap<>();
@@ -762,7 +785,7 @@ public class SessionManager {
     }
 
     /** When the S3 credentials of each session's Pod expire, as last written; a Pod not listed is renewed at once. */
-    private final Map<String, java.time.Instant> s3Expiry = new java.util.concurrent.ConcurrentHashMap<>();
+    private final Map<String, java.time.Instant> s3Expiry = new java.util.HashMap<>();
 
     /** Credentials are renewed this long before they expire: the kubelet needs a minute or two to update the Pod. */
     static final java.time.Duration S3_RENEW_BEFORE = java.time.Duration.ofMinutes(6);

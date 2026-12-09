@@ -1,5 +1,8 @@
 package com.scivicslab.k8spups.resource;
 
+import com.scivicslab.k8spups.actor.SessionEgressMeter;
+import com.scivicslab.pojoactor.core.ActorRef;
+import com.scivicslab.pojoactor.core.ActorSystem;
 import io.vertx.core.Vertx;
 import io.vertx.core.buffer.Buffer;
 import io.vertx.core.http.HttpServer;
@@ -12,7 +15,7 @@ import org.junit.jupiter.api.Test;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.concurrent.atomic.LongAdder;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -28,8 +31,7 @@ class WebSocketRelayTest {
     private HttpServer toolServer;
     private HttpServer relayServer;
     private WebSocketClient client;
-    private final LongAdder counter = new LongAdder();
-    private final LongAdder fromBrowser = new LongAdder();
+    private final CountingTally tally = new CountingTally();
     private final CountDownLatch toolSawClose = new CountDownLatch(1);
     private final AtomicReference<Short> toolSawCloseStatus = new AtomicReference<>();
     private volatile io.vertx.core.http.ServerWebSocket toolSide;
@@ -53,7 +55,7 @@ class WebSocketRelayTest {
         relayServer = vertx.createHttpServer().webSocketHandler(browserSide -> {
             browserSide.pause();
             client.connect(toolServer.actualPort(), "localhost", "/").onSuccess(tool -> {
-                WebSocketRelay.connect(browserSide, tool, counter, fromBrowser);
+                WebSocketRelay.connect(browserSide, tool, tally, frame -> true);
                 browserSide.resume();
             });
         });
@@ -82,7 +84,7 @@ class WebSocketRelayTest {
         browser.writeTextMessage("hello");
         assertTrue(latch.await(5, TimeUnit.SECONDS));
         assertEquals("echo:hello", got.get());
-        assertTrue(counter.sum() >= "hello".length() + "echo:hello".length());
+        assertTrue(tally.relayed.get() >= "hello".length() + "echo:hello".length());
     }
 
     /** What the user does counts as use of the session; what the tool shows on its own does not. */
@@ -93,7 +95,7 @@ class WebSocketRelayTest {
         browser.textMessageHandler(m -> connected.countDown());
         browser.writeTextMessage("first key");          // the relay is connected end to end once this is answered
         assertTrue(connected.await(5, TimeUnit.SECONDS));
-        assertEquals(1, fromBrowser.sum());
+        assertEquals(1, tally.used.get());
 
         CountDownLatch pushed = new CountDownLatch(3);
         browser.textMessageHandler(m -> pushed.countDown());
@@ -101,13 +103,13 @@ class WebSocketRelayTest {
         toolSide.writeTextMessage("tool output 2");
         toolSide.writeTextMessage("tool output 3");
         assertTrue(pushed.await(5, TimeUnit.SECONDS));
-        assertEquals(1, fromBrowser.sum(), "what the tool shows on its own is not use");
+        assertEquals(1, tally.used.get(), "what the tool shows on its own is not use");
 
         CountDownLatch answered = new CountDownLatch(1);
         browser.textMessageHandler(m -> answered.countDown());
         browser.writeTextMessage("a key the user typed");
         assertTrue(answered.await(5, TimeUnit.SECONDS));
-        assertEquals(2, fromBrowser.sum());
+        assertEquals(2, tally.used.get());
     }
 
     @Test
@@ -173,72 +175,121 @@ class WebSocketRelayTest {
         assertTrue(uncaught.isEmpty(), "uncaught " + uncaught.size() + ", the first: " + stackOf(uncaught));
     }
 
+    /** A tally that counts into atomics (test code may use them) and records the thread of each close handler. */
+    private static final class CountingTally implements WebSocketRelay.Tally {
+        final AtomicLong relayed = new AtomicLong();
+        final AtomicLong sent = new AtomicLong();
+        final AtomicLong used = new AtomicLong();
+        final java.util.List<Thread> closeThreads = new java.util.concurrent.CopyOnWriteArrayList<>();
+
+        @Override public void relayed(long bytes) { relayed.addAndGet(bytes); }
+        @Override public void sentToBrowser(long bytes) { sent.addAndGet(bytes); }
+        @Override public void browserUsed() { used.incrementAndGet(); }
+        @Override public void closed() { closeThreads.add(Thread.currentThread()); }
+    }
+
     /**
-     * A second relay in front of the same tool, with the egress limit of the session: what the tool sends to the browser
-     * is added to {@code sentToBrowser}, and the relay closes both sides once it is over {@code limit} bytes.
+     * A second relay in front of the same tool, wired to the real meter actor as SessionWebSocketProxy does: the bytes
+     * the tool sends are told to the meter, and the meter runs the registered closer once the session is over limit.
      */
-    private int relayWithLimit(LongAdder sentToBrowser, long limit) throws Exception {
+    private int relayWithLimit(ActorRef<SessionEgressMeter> meter, long limit, AtomicLong closerRuns) throws Exception {
         HttpServer limited = vertx.createHttpServer().webSocketHandler(browserSide -> {
             browserSide.pause();
+            io.vertx.core.Context context = vertx.getOrCreateContext();
             client.connect(toolServer.actualPort(), "localhost", "/").onSuccess(tool -> {
-                WebSocketRelay.connect(browserSide, tool, new LongAdder(), new LongAdder(), frame -> true,
-                    sentToBrowser, () -> sentToBrowser.sum() > limit);
+                meter.tell(m -> m.watch("s1", browserSide, () -> {
+                    closerRuns.incrementAndGet();
+                    context.runOnContext(v -> WebSocketRelay.closeForLimit(browserSide, tool));
+                }));
+                WebSocketRelay.connect(browserSide, tool, new WebSocketRelay.Tally() {
+                    @Override public void relayed(long bytes) { meter.tell(m -> m.addRelayed("s1", bytes)); }
+                    @Override public void sentToBrowser(long bytes) { meter.tell(m -> m.addSentOnWebSocket("s1", bytes, limit)); }
+                    @Override public void browserUsed() { meter.tell(m -> m.browserUsed("s1")); }
+                    @Override public void closed() { meter.tell(m -> m.unwatch("s1", browserSide)); }
+                }, frame -> true);
                 browserSide.resume();
             });
         });
         return limited.listen(0).toCompletionStage().toCompletableFuture().get(5, TimeUnit.SECONDS).actualPort();
     }
 
-    /** SessionEgress: a session that has sent its limit to the browser is cut with 1008, and the message over it is not delivered. */
+    /** A session that has sent more than its limit to the browser is cut with 1008, on both sides, and its closer runs once. */
     @Test
     void whatTheToolSendsOverTheLimitClosesBothSidesWith1008() throws Exception {
-        LongAdder sentToBrowser = new LongAdder();
-        int port = relayWithLimit(sentToBrowser, 100);
-        WebSocket browser = client.connect(port, "localhost", "/")
-            .toCompletionStage().toCompletableFuture().get(5, TimeUnit.SECONDS);
-        var received = new java.util.concurrent.CopyOnWriteArrayList<String>();
-        CountDownLatch answered = new CountDownLatch(1);
-        CountDownLatch browserSawClose = new CountDownLatch(1);
-        AtomicReference<Short> browserStatus = new AtomicReference<>();
-        browser.textMessageHandler(m -> {
-            received.add(m);
-            answered.countDown();
-        });
-        browser.closeHandler(v -> {
-            browserStatus.set(browser.closeStatusCode());
-            browserSawClose.countDown();
-        });
+        ActorSystem system = new ActorSystem("relay-test");
+        try {
+            ActorRef<SessionEgressMeter> meter = system.actorOf(SessionEgressMeter.ACTOR_NAME, new SessionEgressMeter());
+            AtomicLong closerRuns = new AtomicLong();
+            int port = relayWithLimit(meter, 100, closerRuns);
+            WebSocket browser = client.connect(port, "localhost", "/")
+                .toCompletionStage().toCompletableFuture().get(5, TimeUnit.SECONDS);
+            CountDownLatch answered = new CountDownLatch(1);
+            CountDownLatch browserSawClose = new CountDownLatch(1);
+            AtomicReference<Short> browserStatus = new AtomicReference<>();
+            browser.textMessageHandler(m -> answered.countDown());
+            browser.closeHandler(v -> {
+                browserStatus.set(browser.closeStatusCode());
+                browserSawClose.countDown();
+            });
+            browser.writeTextMessage("hi");
+            assertTrue(answered.await(5, TimeUnit.SECONDS));
 
-        browser.writeTextMessage("hi");                 // the relay is connected end to end once this is answered
-        assertTrue(answered.await(5, TimeUnit.SECONDS));
-        assertEquals("echo:hi".length(), sentToBrowser.sum(), "only what goes to the browser is counted");
+            String fifty = "a".repeat(50);
+            toolSide.writeTextMessage(fifty);
+            toolSide.writeTextMessage(fifty);
+            assertTrue(browserSawClose.await(5, TimeUnit.SECONDS));
+            assertTrue(toolSawClose.await(5, TimeUnit.SECONDS));
 
-        String fifty = "a".repeat(50);
-        toolSide.writeTextMessage(fifty);               // 57 bytes in all: under the limit, delivered
-        toolSide.writeTextMessage(fifty);               // 107 bytes in all: over the limit, not delivered
-        assertTrue(browserSawClose.await(5, TimeUnit.SECONDS));
-        assertTrue(toolSawClose.await(5, TimeUnit.SECONDS));
-
-        assertEquals((short) 1008, browserStatus.get());
-        assertEquals((short) 1008, toolSawCloseStatus.get());
-        assertEquals(java.util.List.of("echo:hi", fifty), received);
+            assertEquals((short) 1008, browserStatus.get());
+            assertEquals((short) 1008, toolSawCloseStatus.get());
+            assertEquals(1, closerRuns.get(), "the closer of the connection runs once");
+            assertEquals(2L * 50 + "echo:hi".length(), meter.ask(m -> m.sent("s1")).get(5, TimeUnit.SECONDS));
+        } finally {
+            system.terminate();
+        }
     }
 
-    /** Without a limit reached, the relay with the egress check passes everything, as the plain relay does. */
+    /** Under the limit nothing is closed and what goes to the browser is counted by the meter actor. */
     @Test
     void underTheLimitTheToolsMessagesAreRelayedAndCounted() throws Exception {
-        LongAdder sentToBrowser = new LongAdder();
-        int port = relayWithLimit(sentToBrowser, 1_000_000);
-        WebSocket browser = client.connect(port, "localhost", "/")
-            .toCompletionStage().toCompletableFuture().get(5, TimeUnit.SECONDS);
-        CountDownLatch answered = new CountDownLatch(3);
+        ActorSystem system = new ActorSystem("relay-test2");
+        try {
+            ActorRef<SessionEgressMeter> meter = system.actorOf(SessionEgressMeter.ACTOR_NAME, new SessionEgressMeter());
+            int port = relayWithLimit(meter, 1_000_000, new AtomicLong());
+            WebSocket browser = client.connect(port, "localhost", "/")
+                .toCompletionStage().toCompletableFuture().get(5, TimeUnit.SECONDS);
+            CountDownLatch answered = new CountDownLatch(3);
+            browser.textMessageHandler(m -> answered.countDown());
+            browser.writeTextMessage("one");
+            browser.writeTextMessage("two");
+            browser.writeTextMessage("three");
+            assertTrue(answered.await(5, TimeUnit.SECONDS));
+            long expected = "echo:one".length() + "echo:two".length() + "echo:three".length();
+            assertEquals(expected, meter.ask(m -> m.sent("s1")).get(5, TimeUnit.SECONDS));
+            assertEquals(expected + "one".length() + "two".length() + "three".length(),
+                meter.ask(m -> m.relayed("s1")).get(5, TimeUnit.SECONDS));
+            assertEquals(1L, toolSawClose.getCount(), "nothing was closed");
+        } finally {
+            system.terminate();
+        }
+    }
+
+    /** The premise of the plain-boolean close guard: both close handlers run on one event-loop thread, and the other side is closed once. */
+    @Test
+    void bothCloseHandlersRunOnOneThreadAndTheOtherSideIsClosedOnce() throws Exception {
+        WebSocket browser = browser();
+        CountDownLatch answered = new CountDownLatch(1);
         browser.textMessageHandler(m -> answered.countDown());
-        browser.writeTextMessage("one");
-        browser.writeTextMessage("two");
-        browser.writeTextMessage("three");
+        browser.writeTextMessage("x");
         assertTrue(answered.await(5, TimeUnit.SECONDS));
-        assertEquals("echo:one".length() + "echo:two".length() + "echo:three".length(), sentToBrowser.sum());
-        assertEquals(1L, toolSawClose.getCount(), "nothing was closed");
+        browser.close((short) 1000, "bye");
+        assertTrue(toolSawClose.await(5, TimeUnit.SECONDS));
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (tally.closeThreads.size() < 2 && System.nanoTime() < deadline) {
+            Thread.sleep(20);
+        }
+        assertEquals(2, tally.closeThreads.size());
+        assertEquals(tally.closeThreads.get(0), tally.closeThreads.get(1));
     }
 
     private static String stackOf(java.util.List<Throwable> uncaught) {

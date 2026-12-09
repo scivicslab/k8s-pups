@@ -14,7 +14,7 @@ import java.util.logging.Logger;
  *
  * <p>The JDK's {@link java.net.http.HttpClient} refuses to set {@code Host} unless the JVM is started with
  * {@code -Djdk.httpclient.allowRestrictedHeaders=host} (the Dockerfile of the controller does). Without it the header is
- * not set, the tool sees the Service name as before, and a warning says why, once.
+ * not set, the tool sees the Service name as before, and a warning says why, once (when this class is first used).
  */
 final class UpstreamHost {
 
@@ -23,26 +23,29 @@ final class UpstreamHost {
     /** The JVM property that lets the HTTP client send a {@code Host} header. */
     static final String ALLOW_PROPERTY = "jdk.httpclient.allowRestrictedHeaders";
 
-    private static volatile boolean warned;
+    /** Whether the HTTP client lets a request carry a {@code Host} header; decided once, when this class is first used. */
+    private static final boolean HOST_ALLOWED = probe();
 
     private UpstreamHost() {
     }
 
-    /** Sets {@code Host} on {@code request} to {@code browserHost}; false when there is none or the client does not allow it. */
-    static boolean apply(HttpRequest.Builder request, String browserHost) {
-        if (browserHost == null || browserHost.isBlank()) {
-            return false;
-        }
+    private static boolean probe() {
         try {
-            request.header("Host", browserHost);
+            HttpRequest.newBuilder(java.net.URI.create("http://localhost/")).header("Host", "probe");
             return true;
         } catch (IllegalArgumentException e) {
-            if (!warned) {
-                warned = true;
-                LOG.warning("The Host header of a relayed request could not be set (" + e.getMessage() + "); start the JVM with -D"
-                    + ALLOW_PROPERTY + "=host. Tools that check the Origin against the Host will refuse their POST requests.");
-            }
+            LOG.warning("The Host header of a relayed request cannot be set (" + e.getMessage() + "); start the JVM with -D"
+                + ALLOW_PROPERTY + "=host. Tools that check the Origin against the Host will refuse their POST requests.");
             return false;
         }
+    }
+
+    /** Sets {@code Host} on {@code request} to {@code browserHost}; false when there is none or the client does not allow it. */
+    static boolean apply(HttpRequest.Builder request, String browserHost) {
+        if (browserHost == null || browserHost.isBlank() || !HOST_ALLOWED) {
+            return false;
+        }
+        request.header("Host", browserHost);
+        return true;
     }
 }

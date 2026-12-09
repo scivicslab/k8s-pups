@@ -4,73 +4,108 @@ import io.vertx.core.http.WebSocketBase;
 import io.vertx.core.http.WebSocketFrame;
 import io.vertx.core.http.WebSocketFrameType;
 
-import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.LongAdder;
-
 /**
  * Connects two WebSockets, the browser's and the tool's, so that every message of one reaches the other and a close of
  * one closes the other. It knows nothing about sessions or users; the caller has decided that the connection is allowed.
+ *
+ * <p>Both sockets belong to the same Vert.x event loop (the caller opens the tool's socket from the event loop that
+ * accepted the browser), so every handler below runs on one thread, one at a time. The relay keeps its own state in
+ * plain fields for that reason; nothing is shared with another thread. What is counted goes out through a {@link Tally},
+ * which must not wait.
  */
 final class WebSocketRelay {
 
     private WebSocketRelay() {
     }
 
+    /** Where the relay reports what it relays. Called on the event loop: it must not block or wait. */
+    interface Tally {
+        /** The bytes of one message, in either direction. */
+        void relayed(long bytes);
+
+        /** The bytes of one message from the tool to the browser. */
+        void sentToBrowser(long bytes);
+
+        /** One message from the browser that counts as the user using the tool. */
+        void browserUsed();
+
+        /** One of the two sockets closed. */
+        void closed();
+    }
+
+    /** A tally that counts nothing. */
+    static final Tally NO_TALLY = new Tally() {
+        @Override public void relayed(long bytes) { }
+        @Override public void sentToBrowser(long bytes) { }
+        @Override public void browserUsed() { }
+        @Override public void closed() { }
+    };
+
+    /** Whether one side has already closed the other; touched only by the handlers of the event loop. */
+    private static final class Closing {
+        private boolean started;
+
+        /** True the first time it is called. */
+        boolean first() {
+            if (started) {
+                return false;
+            }
+            started = true;
+            return true;
+        }
+    }
+
     /**
      * Starts relaying. Both sockets must be open and must not have a frame handler yet.
      *
-     * @param counter the bytes of every message relayed in either direction are added here
+     * @param isUse only the messages of the browser that this accepts are reported as {@link Tally#browserUsed} (the
+     *              first frame of each message is judged; continuation frames are not)
      */
-    static void connect(WebSocketBase browser, WebSocketBase tool, LongAdder counter) {
-        connect(browser, tool, counter, new LongAdder());
-    }
-
-    /**
-     * As above, and counts the messages the browser sends: what the user does, as opposed to what the tool shows.
-     *
-     * @param fromBrowser one is added for every message relayed from the browser to the tool
-     */
-    static void connect(WebSocketBase browser, WebSocketBase tool, LongAdder counter, LongAdder fromBrowser) {
-        connect(browser, tool, counter, fromBrowser, frame -> true);
-    }
-
-    /**
-     * As above; only the messages of the browser that {@code isUse} accepts are counted in {@code fromBrowser} (the
-     * first frame of each message is judged; continuation frames are not counted).
-     */
-    static void connect(WebSocketBase browser, WebSocketBase tool, LongAdder counter, LongAdder fromBrowser,
+    static void connect(WebSocketBase browser, WebSocketBase tool, Tally tally,
                         java.util.function.Predicate<WebSocketFrame> isUse) {
-        connect(browser, tool, counter, fromBrowser, isUse, new LongAdder(), () -> false);
-    }
-
-    /**
-     * As above; the bytes of every message from the tool to the browser are also added to {@code sentToBrowser}, and the
-     * connection is closed (status 1008) as soon as {@code overLimit} says that what the session sent is too much.
-     */
-    static void connect(WebSocketBase browser, WebSocketBase tool, LongAdder counter, LongAdder fromBrowser,
-                        java.util.function.Predicate<WebSocketFrame> isUse, LongAdder sentToBrowser,
-                        java.util.function.BooleanSupplier overLimit) {
-        AtomicBoolean closing = new AtomicBoolean();
+        Closing closing = new Closing();
         try {
-            pipe(browser, tool, counter, fromBrowser, isUse, new LongAdder(), () -> false);
-            pipe(tool, browser, counter, new LongAdder(), frame -> false, sentToBrowser, overLimit);
-            browser.closeHandler(v -> closeOther(browser, tool, closing));
-            tool.closeHandler(v -> closeOther(tool, browser, closing));
+            pipe(browser, tool, tally, isUse, false);
+            pipe(tool, browser, tally, frame -> false, true);
+            browser.closeHandler(v -> {
+                tally.closed();
+                closeOther(browser, tool, closing);
+            });
+            tool.closeHandler(v -> {
+                tally.closed();
+                closeOther(tool, browser, closing);
+            });
             browser.exceptionHandler(e -> closeOther(browser, tool, closing));
             tool.exceptionHandler(e -> closeOther(tool, browser, closing));
         } catch (IllegalStateException closedBeforeConnecting) {
             // One side closed while the other was being connected (a browser that gave up, for instance): no handler
             // can be set on a closed socket, and the close handler that would have closed the other never runs.
-            closing.set(true);
+            closing.first();
+            tally.closed();
             closeQuietly(browser);
             closeQuietly(tool);
             return;
         }
         // A side that closed just before the handlers were set has missed its close event.
         if (browser.isClosed()) {
+            tally.closed();
             closeOther(browser, tool, closing);
         } else if (tool.isClosed()) {
+            tally.closed();
             closeOther(tool, browser, closing);
+        }
+    }
+
+    /** Closes both sockets with 1008 (the message violates a policy): the session has sent all it may. Safe on a closed socket. */
+    static void closeForLimit(WebSocketBase browser, WebSocketBase tool) {
+        for (WebSocketBase socket : new WebSocketBase[] { tool, browser }) {
+            try {
+                if (!socket.isClosed()) {
+                    socket.close((short) 1008, "Data export limit of the session reached");
+                }
+            } catch (IllegalStateException alreadyClosed) {
+                // nothing to close
+            }
         }
     }
 
@@ -84,9 +119,8 @@ final class WebSocketRelay {
         }
     }
 
-    private static void pipe(WebSocketBase from, WebSocketBase to, LongAdder counter, LongAdder messages,
-                             java.util.function.Predicate<WebSocketFrame> isUse, LongAdder sent,
-                             java.util.function.BooleanSupplier overLimit) {
+    private static void pipe(WebSocketBase from, WebSocketBase to, Tally tally,
+                             java.util.function.Predicate<WebSocketFrame> isUse, boolean towardsBrowser) {
         from.frameHandler(frame -> {
             // Each side answers the other's ping by itself; relaying them would answer twice.
             if (frame.isPing() || frame.type() == WebSocketFrameType.PONG) {
@@ -97,15 +131,10 @@ final class WebSocketRelay {
                 if (to.isClosed()) {
                     return;
                 }
-                counter.add(frame.binaryData().length());
-                sent.add(frame.binaryData().length());
-                if ((frame.isText() || frame.isBinary()) && isUse.test(frame)) messages.increment();
-                if (overLimit.getAsBoolean()) {
-                    // 1008: the message violates a policy. Neither side gets this message.
-                    to.close((short) 1008, "Data export limit of the session reached");
-                    from.close((short) 1008, "Data export limit of the session reached");
-                    return;
-                }
+                int length = frame.binaryData().length();
+                tally.relayed(length);
+                if (towardsBrowser) tally.sentToBrowser(length);
+                if ((frame.isText() || frame.isBinary()) && isUse.test(frame)) tally.browserUsed();
                 to.writeFrame(copyOf(frame));
                 if (!to.isClosed() && to.writeQueueFull()) {
                     from.pause();
@@ -130,8 +159,8 @@ final class WebSocketRelay {
         return WebSocketFrame.binaryFrame(frame.binaryData(), frame.isFinal());
     }
 
-    private static void closeOther(WebSocketBase closed, WebSocketBase other, AtomicBoolean closing) {
-        if (!closing.compareAndSet(false, true)) {
+    private static void closeOther(WebSocketBase closed, WebSocketBase other, Closing closing) {
+        if (!closing.first()) {
             return;
         }
         if (!other.isClosed()) {

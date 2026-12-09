@@ -7,7 +7,7 @@ import java.util.Arrays;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.HashMap;
 import java.util.logging.Logger;
 import java.util.stream.Collectors;
 
@@ -111,7 +111,7 @@ public final class PassportConfig {
         private final VisaCheck.JwksSource origin;
         private final long seconds;
         private final Clock clock;
-        private final Map<String, Entry> entries = new ConcurrentHashMap<>();
+        private final Map<String, Entry> entries = new HashMap<>();
 
         CachedJwks(VisaCheck.JwksSource origin, long seconds, Clock clock) {
             this.origin = origin;

@@ -1,5 +1,6 @@
 package com.scivicslab.k8spups.resource;
 
+import com.scivicslab.k8spups.actor.SessionEgressMeter;
 import com.scivicslab.k8spups.actor.SessionManager;
 import com.scivicslab.k8spups.actor.SessionStatus;
 import com.scivicslab.k8spups.actor.K8sPupsActorSystem;
@@ -10,6 +11,8 @@ import io.quarkus.security.identity.SecurityIdentity;
 import io.quarkus.vertx.http.HttpServerOptionsCustomizer;
 import io.quarkus.vertx.http.runtime.RouteConstants;
 import io.quarkus.vertx.http.runtime.security.QuarkusHttpUser;
+import io.vertx.core.Context;
+import io.vertx.core.Future;
 import io.vertx.core.MultiMap;
 import io.vertx.core.Vertx;
 import io.vertx.core.http.HttpMethod;
@@ -34,8 +37,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.LongAdder;
+import java.util.concurrent.CompletableFuture;
 import java.util.logging.Logger;
 
 /**
@@ -57,12 +59,6 @@ public class SessionWebSocketProxy implements HttpServerOptionsCustomizer {
 
     /** How long to wait for the tool to accept the connection; the browser gets a 502 after this, not a minute later. */
     private static final int CONNECT_TIMEOUT_MS = 10_000;
-
-    /**
-     * How often an open connection is looked at: the session's idle timer is touched when the browser sent a message
-     * since the last look. A connection the user left open with nothing sent does not keep the session in use.
-     */
-    private static final long TOUCH_INTERVAL_MS = 60_000;
 
     /**
      * The WebSocket sub-protocols that the proxy passes on. A tool that needs one answers only a connection opened with it:
@@ -91,8 +87,16 @@ public class SessionWebSocketProxy implements HttpServerOptionsCustomizer {
     @ConfigProperty(name = "k8spups.user-pods-namespace", defaultValue = "user-pods")
     String userPodsNamespace;
 
-    private final ConcurrentHashMap<String, LongAdder> relayedBytes = new ConcurrentHashMap<>();
-    private volatile WebSocketClient client;
+    /** The client that opens the connections to the tools; made once, when this bean is created. */
+    private WebSocketClient client;
+
+    @jakarta.annotation.PostConstruct
+    void createClient() {
+        client = vertx.createWebSocketClient(new WebSocketClientOptions()
+            .setConnectTimeout(CONNECT_TIMEOUT_MS)
+            .setMaxFrameSize(MAX_FRAME_BYTES)
+            .setMaxMessageSize(4 * MAX_FRAME_BYTES));
+    }
 
     @Override
     public void customizeHttpServer(HttpServerOptions options) {
@@ -113,8 +117,7 @@ public class SessionWebSocketProxy implements HttpServerOptionsCustomizer {
 
     /** Bytes relayed so far for the session, in both directions. The limit on a session's total reads this. */
     public long relayedBytes(String sessionId) {
-        LongAdder adder = relayedBytes.get(sessionId);
-        return adder == null ? 0 : adder.sum();
+        return egress.meter().ask(m -> m.relayed(sessionId)).join();
     }
 
     private void handle(RoutingContext ctx, String prefix) {
@@ -145,12 +148,13 @@ public class SessionWebSocketProxy implements HttpServerOptionsCustomizer {
         Map<String, List<String>> inHeaders = headersOf(request.headers());
         String browserHost = request.getHeader("Host");
 
-        // The session lookup waits on the session actor, so it runs on a worker thread, not on the event loop.
-        vertx.<SessionTarget.Resolution>executeBlocking(() -> {
-            ActorRef<SessionManager> sm = actorSystem.getSessionManager();
-            List<SessionStatus> userSessions = sm.ask(mgr -> mgr.getUserSessions(sm, user)).get();
-            ToolPlugin[] tools = sm.ask(SessionManager::listAvailableTools).get().toArray(new ToolPlugin[0]);
-            SessionTarget.Resolution resolution = SessionTarget.resolve(first, subPath, rawQuery, "ws", userSessions,
+        // The lookup is two messages to actors; the event loop does not wait for them. Their answers come back to this
+        // request's own context, so what follows runs on the event loop again.
+        Context context = vertx.getOrCreateContext();
+        ActorRef<SessionManager> sm = actorSystem.getSessionManager();
+        CompletableFuture<Lookup> lookup = sm.ask(mgr -> mgr.getSessionsAndTools(sm, user)).thenCompose(known -> {
+            ToolPlugin[] tools = known.tools().toArray(new ToolPlugin[0]);
+            SessionTarget.Resolution resolution = SessionTarget.resolve(first, subPath, rawQuery, "ws", known.sessions(),
                 name -> {
                     for (ToolPlugin t : tools) {
                         if (t.displayName().equals(name)) {
@@ -159,17 +163,20 @@ public class SessionWebSocketProxy implements HttpServerOptionsCustomizer {
                     }
                     return null;
                 }, userPodsNamespace);
-            if (resolution.kind() != SessionTarget.Kind.FORBIDDEN) {
-                sm.tell(mgr -> mgr.touchSession(sm, resolution.sessionId()));
+            if (resolution.kind() == SessionTarget.Kind.FORBIDDEN) {
+                return CompletableFuture.completedFuture(new Lookup(resolution, false));
             }
-            return resolution;
-        }).onSuccess(resolution -> {
+            sm.tell(mgr -> mgr.touchSession(sm, resolution.sessionId()));
+            return egress.overSessionLimitLater(resolution.sessionId()).thenApply(over -> new Lookup(resolution, over));
+        });
+        Future.fromCompletionStage(lookup, context).onSuccess(found -> {
+            SessionTarget.Resolution resolution = found.resolution();
             if (resolution.kind() == SessionTarget.Kind.FORBIDDEN) {
                 LOG.warning("Unauthorized WebSocket access: user=" + user + " sessionId=" + first);
                 reject(ctx, 403, "You do not own this session");
                 return;
             }
-            if (egress.overSessionLimit(resolution.sessionId())) {
+            if (found.overLimit()) {
                 egress.recordRefusal(user, resolution.sessionId(), resolution.tool(), "the session has already sent its limit; a WebSocket is not opened");
                 reject(ctx, 403, "The session has reached its data export limit");
                 return;
@@ -179,6 +186,10 @@ public class SessionWebSocketProxy implements HttpServerOptionsCustomizer {
             LOG.severe("WebSocket session lookup failed: [" + e.getClass().getSimpleName() + "] " + e);
             reject(ctx, 500, "Session lookup failed");
         });
+    }
+
+    /** What the lookup found: the session the path names, and whether it has already sent its limit. */
+    private record Lookup(SessionTarget.Resolution resolution, boolean overLimit) {
     }
 
     /** Connects to the tool first, then accepts the browser, so a tool that refuses is reported to the browser as such. */
@@ -196,47 +207,34 @@ public class SessionWebSocketProxy implements HttpServerOptionsCustomizer {
             LOG.warning("WebSocket upgrade of the browser failed for " + target.what() + ": " + e);
             tool.close();
         }).onSuccess(browser -> {
-            LongAdder counter = relayedBytes.computeIfAbsent(target.sessionId(), id -> new LongAdder());
-            LongAdder fromBrowser = new LongAdder();
             String toolName = target.tool();
             String sessionId = target.sessionId();
-            WebSocketRelay.connect(browser, tool, counter, fromBrowser, frame -> UseRules.webSocketIsUse(toolName,
-                frame.isText() ? frame.textData() : null, frame.isBinary() ? frame.binaryData().getBytes() : null),
-                egress.counter(sessionId), () -> egress.overSessionLimit(sessionId));
-            // The relay owns the close handlers (a close of one side closes the other), so the timer stops itself
-            long[] seen = {0};
-            vertx.setPeriodic(TOUCH_INTERVAL_MS, id -> {
-                long sent = fromBrowser.sum();
-                if (sent != seen[0]) {
-                    seen[0] = sent;
-                    touch(target.sessionId());
+            ActorRef<SessionEgressMeter> meter = egress.meter();
+            long limit = egress.maxSessionBytes();
+            Context context = vertx.getOrCreateContext();
+            // The meter closes this connection when the session has sent its limit; it runs on the event loop again.
+            meter.tell(m -> m.watch(sessionId, browser, () -> context.runOnContext(v -> WebSocketRelay.closeForLimit(browser, tool))));
+            WebSocketRelay.connect(browser, tool, new WebSocketRelay.Tally() {
+                @Override public void relayed(long bytes) {
+                    meter.tell(m -> m.addRelayed(sessionId, bytes));
                 }
-                if (browser.isClosed()) vertx.cancelTimer(id);
-            });
+                @Override public void sentToBrowser(long bytes) {
+                    meter.tell(m -> m.addSentOnWebSocket(sessionId, bytes, limit));
+                }
+                @Override public void browserUsed() {
+                    meter.tell(m -> m.browserUsed(sessionId));
+                }
+                @Override public void closed() {
+                    meter.tell(m -> m.unwatch(sessionId, browser));
+                }
+            }, frame -> UseRules.webSocketIsUse(toolName,
+                frame.isText() ? frame.textData() : null, frame.isBinary() ? frame.binaryData().getBytes() : null));
             LOG.info("WebSocket relay opened: " + target.what() + " -> " + request.path());
         }));
     }
 
-    private void touch(String sessionId) {
-        ActorRef<SessionManager> sm = actorSystem.getSessionManager();
-        sm.tell(mgr -> mgr.touchSession(sm, sessionId));
-    }
-
     private WebSocketClient client() {
-        WebSocketClient c = client;
-        if (c == null) {
-            synchronized (this) {
-                c = client;
-                if (c == null) {
-                    c = vertx.createWebSocketClient(new WebSocketClientOptions()
-                        .setConnectTimeout(CONNECT_TIMEOUT_MS)
-                        .setMaxFrameSize(MAX_FRAME_BYTES)
-                        .setMaxMessageSize(4 * MAX_FRAME_BYTES));
-                    client = c;
-                }
-            }
-        }
-        return c;
+        return client;
     }
 
     private static void reject(RoutingContext ctx, int status, String message) {

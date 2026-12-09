@@ -854,11 +854,11 @@ public class DashboardResource {
                     long thisResponse = 0;
                     while ((n = bodyStream.read(buf)) != -1) {
                         if (sessionId != null) {
-                            egress.counter(sessionId).add(n);
+                            long sentByTheSession = egress.addSent(sessionId, n);
                             thisResponse += n;
-                            if (egress.overResponseLimit(thisResponse, eventStream) || egress.overSessionLimit(sessionId)) {
+                            if (egress.overResponseLimit(thisResponse, eventStream) || egress.sessionLimitReached(sentByTheSession)) {
                                 egress.recordRefusal(user, sessionId, tool, "the response was stopped after " + thisResponse
-                                    + " bytes; the session has sent " + egress.counter(sessionId).sum() + " bytes");
+                                    + " bytes; the session has sent " + sentByTheSession + " bytes");
                                 throw new java.io.IOException("Data export limit of the session reached");
                             }
                         }

@@ -18,7 +18,6 @@ import io.fabric8.kubernetes.api.model.metrics.v1beta1.NodeMetrics;
 import io.fabric8.kubernetes.api.model.metrics.v1beta1.NodeMetricsList;
 
 import java.util.*;
-import java.util.concurrent.CompletableFuture;
 import java.util.function.BiConsumer;
 import java.util.logging.Logger;
 import java.util.Objects;
@@ -217,22 +216,20 @@ public class K8sApiClient {
 
     // -- Pod operations --
 
-    public CompletableFuture<Pod> createPod(SessionInfo info) {
-        return CompletableFuture.supplyAsync(() -> {
-            Pod pod = buildPodSpec(info);
-            Pod created = client.pods().inNamespace(userPodsNamespace).resource(pod).create();
-            LOG.info("Pod created: " + created.getMetadata().getName());
-            ownS3Credentials(created);
-            return created;
-        });
+    /** Creates the Pod and returns it. Blocks the calling thread (an actor's virtual thread) until it exists. */
+    public Pod createPod(SessionInfo info) {
+        Pod pod = buildPodSpec(info);
+        Pod created = client.pods().inNamespace(userPodsNamespace).resource(pod).create();
+        LOG.info("Pod created: " + created.getMetadata().getName());
+        ownS3Credentials(created);
+        return created;
     }
 
-    public CompletableFuture<Void> deletePod(String podName) {
-        return CompletableFuture.runAsync(() -> {
-            client.pods().inNamespace(userPodsNamespace).withName(podName).delete();
-            client.secrets().inNamespace(userPodsNamespace).withName(s3SecretName(podName)).delete();
-            LOG.info("Pod deleted: " + podName);
-        });
+    /** Deletes the Pod and its S3 Secret, and returns when both requests are done; a failure is thrown to the caller. */
+    public void deletePod(String podName) {
+        client.pods().inNamespace(userPodsNamespace).withName(podName).delete();
+        client.secrets().inNamespace(userPodsNamespace).withName(s3SecretName(podName)).delete();
+        LOG.info("Pod deleted: " + podName);
     }
 
     /** The Secret that holds the S3 credentials of the session whose Pod is {@code podName}. */

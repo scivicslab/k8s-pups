@@ -85,8 +85,8 @@ public class Session {
         state = SessionState.STARTING;
 
         // start() is invoked via tell() and runs on this actor's virtual thread.
-        // Blocking on createPod().get() suspends the virtual thread (unmounts from carrier)
-        // while the ForkJoinPool creates the Pod, then resumes here when done.
+        // Blocking on createPod() suspends the virtual thread (unmounts from carrier)
+        // while the API server creates the Pod, then resumes here when done.
         // All subsequent k8s API calls are blocking I/O, which virtual threads handle fine.
         try {
             ToolPlugin plugin = info.toolPlugin();
@@ -162,12 +162,9 @@ public class Session {
             // Create Pod and Service. No per-session HTTPRoute is created;
             // all /session/{id}/* traffic routes through the controller catch-all
             // which enforces ownership before proxying to the pod Service.
-            var podFuture = k8sClient.createPod(info);
-
+            // Runs on this actor's virtual thread, so waiting for the API server here blocks nothing else.
+            k8sClient.createPod(info);
             k8sClient.createService(info);
-
-            // Wait for Pod object to exist before setting up the watch.
-            podFuture.get();
             recordCreated();
 
             // Route pod watch events through the actor message queue via self.tell(),
@@ -276,7 +273,7 @@ public class Session {
         try {
             k8sClient.deletePod(info.podName());
         } catch (Exception e) {
-            LOG.warning("Failed to delete Pod for " + info.sessionId() + ": " + e.getMessage());
+            LOG.warning("Failed to delete Pod " + info.podName() + " (and its S3 Secret) for " + info.sessionId() + ": " + e);
         }
         recordEnded(reason);
 
@@ -300,6 +297,18 @@ public class Session {
             LOG.info("Session " + info.sessionId() + " (" + info.toolPlugin().name() + ", " + state + ") to be stopped: " + reason);
         }
         return reason;
+    }
+
+    /** When the user last used the session. */
+    Instant lastAccess() {
+        return lastAccessTime;
+    }
+
+    /** Record that the user used the session at {@code at}; an earlier time than the last use changes nothing. */
+    public void touchAt(Instant at) {
+        if (lastAccessTime == null || at.isAfter(lastAccessTime)) {
+            lastAccessTime = at;
+        }
     }
 
     /** Record user activity to reset idle timer. */

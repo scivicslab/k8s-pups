@@ -24,7 +24,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.ServiceLoader;
 import java.util.Set;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.logging.Logger;
@@ -271,6 +270,9 @@ public class K8sPupsActorSystem {
         actorSystem.actorOf(com.scivicslab.k8spups.usage.PodUsageService.ACTOR_NAME,
             new com.scivicslab.k8spups.usage.PodUsageService(podUsageRepository));
 
+        // What each session sent to the browser and when its user last used it: one actor, so nothing is shared by threads
+        actorSystem.actorOf(SessionEgressMeter.ACTOR_NAME, new SessionEgressMeter());
+
         // Create SessionManager
         SessionManager manager = new SessionManager(
             k8sClient, plugins, controllerNamespace, maxSessions, maxSessionsPerUser,
@@ -323,12 +325,10 @@ public class K8sPupsActorSystem {
             List<Pod> managedPods = k8sClient.listManagedPods();
 
             // Collect orphaned session IDs from Services, HTTPRoutes, and SecurityPolicies
-            CompletableFuture<List<String>> servicesFuture = CompletableFuture.supplyAsync(
-                k8sClient::listManagedServiceSessionIds);
-            CompletableFuture<List<String>> routesFuture = CompletableFuture.supplyAsync(
-                k8sClient::listManagedHTTPRouteSessionIds);
-            CompletableFuture<List<String>> securityPoliciesFuture = CompletableFuture.supplyAsync(
-                k8sClient::listManagedSecurityPolicySessionIds);
+            // Runs once at start-up, so the three lists are read one after another.
+            List<String> serviceSessionIds = k8sClient.listManagedServiceSessionIds();
+            List<String> routeSessionIds = k8sClient.listManagedHTTPRouteSessionIds();
+            List<String> securityPolicySessionIds = k8sClient.listManagedSecurityPolicySessionIds();
 
             // Build set of session IDs that have a Pod
             Set<String> podSessionIds = new HashSet<>();
@@ -390,9 +390,9 @@ public class K8sPupsActorSystem {
 
             // Clean up orphaned Services/HTTPRoutes/SecurityPolicies that have no corresponding Pod
             Set<String> orphanedNonPodSessions = new HashSet<>();
-            orphanedNonPodSessions.addAll(servicesFuture.get(10, TimeUnit.SECONDS));
-            orphanedNonPodSessions.addAll(routesFuture.get(10, TimeUnit.SECONDS));
-            orphanedNonPodSessions.addAll(securityPoliciesFuture.get(10, TimeUnit.SECONDS));
+            orphanedNonPodSessions.addAll(serviceSessionIds);
+            orphanedNonPodSessions.addAll(routeSessionIds);
+            orphanedNonPodSessions.addAll(securityPolicySessionIds);
             orphanedNonPodSessions.removeAll(podSessionIds);
             for (String sessionId : orphanedNonPodSessions) {
                 LOG.info("Deleting orphaned non-pod resources for session: " + sessionId);
@@ -427,6 +427,11 @@ public class K8sPupsActorSystem {
     /** The dataset-manager actor, looked up by name in the actor system. */
     public ActorRef<com.scivicslab.k8spups.dataset.DatasetService> getDatasetManager() {
         return actorSystem.getActor(com.scivicslab.k8spups.dataset.DatasetService.ACTOR_NAME);
+    }
+
+    /** The actor that counts what sessions send to the browser, looked up by name in the actor system. */
+    public ActorRef<SessionEgressMeter> getEgressMeter() {
+        return actorSystem.getActor(SessionEgressMeter.ACTOR_NAME);
     }
 
     public ActorRef<SessionManager> getSessionManager() {
