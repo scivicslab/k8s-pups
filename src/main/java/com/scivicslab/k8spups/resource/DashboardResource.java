@@ -87,7 +87,7 @@ public class DashboardResource {
     String userPodsNamespace;
 
     // Name shown in the page title and the header, so that several deployments of this
-    // controller (for example /pups and /pups-with-audit) can be told apart in the browser.
+    // controller (for example /pups and /pups-TRE) can be told apart in the browser.
     @ConfigProperty(name = "k8spups.display-name", defaultValue = "k8s-pups")
     String displayName;
 
