@@ -1,5 +1,7 @@
 package com.scivicslab.k8spups.plugin;
 
+import org.eclipse.microprofile.config.ConfigProvider;
+
 import java.util.List;
 import java.util.Map;
 
@@ -58,9 +60,18 @@ public class HtmlSaurusPlugin implements ToolPlugin {
         return ConnectionType.HTTP;
     }
 
+    /**
+     * The portal sends the text of the documents to the GPU broker for the embeddings of its semantic search, on the
+     * broker's queue for them. The broker is the one address a session's Pod may reach; the portal's own default is
+     * outside the cluster. The address is deployment config ({@code K8SPUPS_HTML_SAURUS_GPU_BROKER_URL}).
+     */
     @Override
     public Map<String, String> environmentVariables() {
-        return Map.of("HOME", "/home/devteam");
+        return Map.of(
+            "HOME", "/home/devteam",
+            "GPU_BROKER_URL", ConfigProvider.getConfig()
+                .getOptionalValue("k8spups.html-saurus.gpu-broker-url", String.class)
+                .orElse("http://gpu-broker:28005"));
     }
 
     /** The portal answers once its projects are built; the index page is its first route. */

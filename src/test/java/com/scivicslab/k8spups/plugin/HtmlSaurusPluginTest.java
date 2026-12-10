@@ -41,4 +41,16 @@ class HtmlSaurusPluginTest {
         assertNotNull(p.checkUserParameter("PORTAL_PROJECTS", "../*"));
         assertNull(p.checkUserParameter("SOMETHING_ELSE", "../*"), "only its own parameter is checked here");
     }
+
+    /**
+     * The portal sends the text of every document to the GPU broker for its embeddings, through the one port of the
+     * broker that a session's Pod may reach; without it, it falls back to an address outside the cluster that a TRE Pod
+     * cannot reach and the semantic search finds nothing.
+     */
+    @Test
+    void thePortalIsToldTheGpuBrokerForItsEmbeddings() {
+        var env = new HtmlSaurusPlugin().environmentVariables();
+        assertEquals("http://gpu-broker:28005", env.get("GPU_BROKER_URL"), env.toString());
+        assertEquals("/home/devteam", env.get("HOME"));
+    }
 }
