@@ -182,6 +182,8 @@ spec:
           port: 8080
 ```
 
+TRE（`/pups-TRE`、namespace `user-pods-with-audit`）では、この egress を足さず、サブツールの登録を使わない。quarkus-chat-ui と html-saurus は単独のツールとして起動する（2026-12-11 の決定）。
+
 `user-pods` namespace の NetworkPolicy は本リポジトリとは別 overlay で管理するため、
 このポリシーは当該 overlay のネットワークポリシー設定ファイルに追加すること。
 
