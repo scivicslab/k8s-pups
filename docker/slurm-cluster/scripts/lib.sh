@@ -8,19 +8,23 @@ slurm_user_name() {
   printf '%s' "${PUPS_USER_ID:-pups}" | tr 'A-Z' 'a-z' | tr -c 'a-z0-9_.-' '_' | cut -c1-32
 }
 
-# identity <container>: writes the container's own passwd and group to a temporary file and moves it into place, so a
-# reader never sees a half-written file (work plan step 4: slurmctld read a passwd that was being rewritten and held
-# jobs as nobody). Each container has its own directory: no container rewrites another's file.
+# identity <container>: the passwd and group that list the running uid as the user, at /tmp/nss of the Pod. Every
+# container of every Pod of the cluster uses the same path, because a job takes the environment of whoever submitted it
+# (NSS_WRAPPER_PASSWD included) to the compute node. Each writer puts the file in place whole: written to a temporary
+# file of its own and renamed, so a reader never sees a half-written file (work plan step 4: slurmctld read a passwd
+# that was being rewritten in place and held jobs as nobody). All writers write the same content.
 identity() {
-  local dir=${NSS_ROOT:-/tmp/nss}/$1 u g n
+  local dir=${NSS_ROOT:-/tmp/nss} u g n tp tg
   u=$(id -u); g=$(id -g); n=$(slurm_user_name)
   mkdir -p "$dir"
-  awk -F: -v u="$u" -v n="$n" '$3 != u && $1 != n' /etc/passwd > "$dir/passwd.tmp"
-  echo "$n:x:$u:$g:k8s-pups user:${HOME:-/data}:/bin/bash" >> "$dir/passwd.tmp"
-  awk -F: -v g="$g" -v n="$n" '$3 != g && $1 != n' /etc/group > "$dir/group.tmp"
-  echo "$n:x:$g:" >> "$dir/group.tmp"
-  mv -f "$dir/passwd.tmp" "$dir/passwd"
-  mv -f "$dir/group.tmp" "$dir/group"
+  tp=$(mktemp "$dir/passwd.$1.XXXXXX"); tg=$(mktemp "$dir/group.$1.XXXXXX")
+  awk -F: -v u="$u" -v n="$n" '$3 != u && $1 != n' /etc/passwd > "$tp"
+  echo "$n:x:$u:$g:k8s-pups user:${HOME:-/data}:/bin/bash" >> "$tp"
+  awk -F: -v g="$g" -v n="$n" '$3 != g && $1 != n' /etc/group > "$tg"
+  echo "$n:x:$g:" >> "$tg"
+  chmod 644 "$tp" "$tg"
+  mv -f "$tp" "$dir/passwd"
+  mv -f "$tg" "$dir/group"
   export LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libnss_wrapper.so NSS_WRAPPER_PASSWD=$dir/passwd NSS_WRAPPER_GROUP=$dir/group
 }
 

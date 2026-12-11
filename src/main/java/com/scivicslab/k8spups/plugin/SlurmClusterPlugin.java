@@ -19,7 +19,7 @@ public class SlurmClusterPlugin implements ToolPlugin {
 
     public static final String NAME = "slurm-cluster";
     /** The image of every Pod of the cluster (slurmctld, slurmdbd, MariaDB, the terminal and slurmd). */
-    public static final String IMAGE = "${REGISTRY}/slurm-cluster:0.1.0-2612111537";
+    public static final String IMAGE = "${REGISTRY}/slurm-cluster:0.1.0-2612111540";
     static final String DATA = "/data";
     static final String SCRIPTS = "/opt/slurm-cluster/";
 

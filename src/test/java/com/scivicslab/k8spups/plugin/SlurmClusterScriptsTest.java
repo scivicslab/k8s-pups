@@ -83,17 +83,20 @@ class SlurmClusterScriptsTest {
     }
 
     @Test
-    void eachContainerGetsAWholePasswdThatNamesItsUidAsTheUser(@TempDir Path dir) throws Exception {
+    void everyContainerPutsTheSamePathInPlaceWholeNamingItsUidAsTheUser(@TempDir Path dir) throws Exception {
         Path nss = dir.resolve("nss");
         String out = run(dir, Map.of("PUPS_USER_ID", "alice", "NSS_ROOT", nss.toString()), "bash", "-c",
             ". '" + SCRIPTS.resolve("lib.sh") + "'; identity slurmctld; echo \"PRELOAD=$NSS_WRAPPER_PASSWD\"");
-        Path passwd = nss.resolve("slurmctld/passwd");
+        Path passwd = nss.resolve("passwd");
         assertTrue(out.contains("PRELOAD=" + passwd), out);
         String uid = new String(new ProcessBuilder("id", "-u").start().getInputStream().readAllBytes()).trim();
         List<String> lines = Files.readAllLines(passwd);
         List<String> ofUid = lines.stream().filter(l -> l.split(":")[2].equals(uid)).toList();
         assertEquals(1, ofUid.size(), "one line for the uid: " + ofUid);
         assertTrue(ofUid.get(0).startsWith("alice:x:" + uid + ":"), ofUid.get(0));
-        assertFalse(Files.exists(nss.resolve("slurmctld/passwd.tmp")), "written to a temporary file and moved");
+        try (var files = Files.list(nss)) {
+            assertEquals(List.of("group", "passwd"), files.map(f -> f.getFileName().toString()).sorted().toList(),
+                "written to a temporary file and moved: nothing else is left");
+        }
     }
 }
