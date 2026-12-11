@@ -260,4 +260,62 @@ public interface ToolPlugin {
     default List<String> capabilities() {
         return Collections.emptyList();
     }
+
+    /**
+     * The name under which the image of this tool is looked up in the image overrides (the tool-images ConfigMap). A
+     * Pod that runs the image of another tool (a compute node of a cluster) names that tool here.
+     */
+    default String imageName() {
+        return name();
+    }
+
+    /**
+     * A command run once in the session's Pod before its containers start (an init container with the tool's image,
+     * environment and mounts). Empty for none.
+     */
+    default List<String> initCommand() {
+        return Collections.emptyList();
+    }
+
+    /**
+     * Containers of the session's Pod besides the tool container, from the tool's image with the tool container's
+     * environment, mounts and security context. They share the Pod's emptyDir volumes with the tool container.
+     */
+    default List<ExtraContainer> extraContainers() {
+        return Collections.emptyList();
+    }
+
+    /**
+     * The Pods of the session besides its own Pod (for example the compute nodes of a cluster), from what the user typed
+     * into the launch form. Each is started, watched, billed and stopped by a Session actor of its own, a child of the
+     * session's actor; the session counts as one in the user's list and limit.
+     *
+     * @param sessionId  the session
+     * @param podName    the name of the session's own Pod
+     * @param userParams what the user typed, by {@link UserParameter#envVarName()}
+     */
+    default List<NodePodPlugin> nodePlugins(String sessionId, String podName, Map<String, String> userParams) {
+        return Collections.emptyList();
+    }
+
+    /**
+     * The node Pod number {@code index} of a session, for taking over a running node Pod after a restart of the controller
+     * (its sizes are read from the Pod, not from the plugin). Null for a tool without node Pods.
+     */
+    default NodePodPlugin nodePlugin(String sessionId, String podName, int index) {
+        return null;
+    }
+
+    /** True when the session's Pods carry the label {@code pod-group=<session>} (all its Pods, own and nodes). */
+    default boolean formsPodGroup() {
+        return false;
+    }
+
+    /**
+     * A question to confirm before the launch when the user lowers the value of a field below what the form showed (the
+     * value of the last launch); null for none.
+     */
+    default String confirmWhenLowered(String envVarName) {
+        return null;
+    }
 }

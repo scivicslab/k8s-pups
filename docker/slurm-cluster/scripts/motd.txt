@@ -1,0 +1,5 @@
+Your Slurm cluster. The files of Slurm are in ~/.slurm (do not edit them; they are written at each launch).
+  sinfo                     the compute nodes
+  sbatch job.sh             submit a job;  squeue, sacct  follow it
+  slurm-submit-client --help   submit more tasks than Slurm holds at once
+The compute nodes see the same storage at the same path; your jobs run as you, on them.

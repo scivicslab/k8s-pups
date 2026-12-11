@@ -57,7 +57,7 @@ public final class ToolImageResolver {
      * {@code ${REGISTRY}} placeholder is replaced with the configured registry host.
      */
     public String resolve(ToolPlugin plugin) {
-        String override = lookup(plugin.name());
+        String override = lookup(plugin.imageName());
         String image = (override != null && !override.isBlank())
                 ? override.trim() : plugin.containerImage();
         return (image == null || registry.isBlank()) ? image : image.replace("${REGISTRY}", registry);

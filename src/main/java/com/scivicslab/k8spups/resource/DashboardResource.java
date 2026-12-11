@@ -316,6 +316,17 @@ public class DashboardResource {
             }
         }
         data.put("rememberedParams", rememberedParams);
+        // The question to confirm when the user lowers a field below the value the form shows (see confirmWhenLowered)
+        Map<String, List<String>> loweredWarnings = new HashMap<>();
+        for (ToolPlugin t : tools) {
+            List<String> warnings = new ArrayList<>();
+            for (var p : t.userParameters()) {
+                String w = t.confirmWhenLowered(p.envVarName());
+                warnings.add(w == null ? "" : w);
+            }
+            loweredWarnings.put(t.name(), warnings);
+        }
+        data.put("loweredWarnings", loweredWarnings);
         data.put("currentStorageSize", storageInfo.getOrDefault("longhorn.size",
             storageInfo.getOrDefault("storageSize", actorSystem.getDefaultStorageSize())));
         data.put("pvcInfo", allPvcInfo);

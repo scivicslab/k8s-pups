@@ -380,6 +380,10 @@
                 <span class="lbl">Memo</span>
                 <input type="text" value="{s.memo}" placeholder="Add memo..."
                        class="memo-input" data-session-id="{s.sessionId}">
+                {#if s.nodePods != null && !s.nodePods.isEmpty()}
+                <span class="lbl">Nodes</span>
+                <span class="node-pods">{#for n in s.nodePods}<code>{n}</code>{#if n_hasNext}<br>{/if}{/for}</span>
+                {/if}
             </div>
             {#if s.state.name == 'STARTING' || s.state.name == 'CREATING'}
             <div class="progress-wrap" style="display:block">
@@ -427,6 +431,8 @@
                        name="userParam_{param_index}"
                        value="{rememberedParams.get(tool.name).get(param_index)}"
                        placeholder="{param.label}"
+                       title="{param.label}"
+                       data-lowered-warning="{loweredWarnings.get(tool.name).get(param_index)}"
                        class="profile-select"
                        style="margin-top:6px;font-size:0.85rem;"
                        {#if param.required}required{/if}>
@@ -516,6 +522,22 @@
 
 <div id="mount-choices" data-json="{mountChoicesJson}" hidden></div>
 <script>
+// A field whose tool asks to confirm a lowered value (the months of Slurm job records): when the user types a smaller
+// number than the form showed (the value of the last launch), the launch waits for a yes.
+document.addEventListener('submit', function (ev) {
+    var form = ev.target;
+    if (!form || form.getAttribute('action') !== 'session/start') return;
+    var fields = form.querySelectorAll('input[data-lowered-warning]');
+    for (var i = 0; i < fields.length; i++) {
+        var f = fields[i], warning = f.getAttribute('data-lowered-warning');
+        if (!warning) continue;
+        var now = parseInt(f.value, 10), before = parseInt(f.defaultValue, 10);
+        if (!isNaN(now) && !isNaN(before) && now < before && !confirm(warning)) {
+            ev.preventDefault();
+            return;
+        }
+    }
+}, true);
     // The user menu closes on a click outside it and on Escape.
     document.addEventListener('click', e => {
         const menu = document.getElementById('user-menu');

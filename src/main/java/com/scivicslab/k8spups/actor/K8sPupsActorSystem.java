@@ -18,6 +18,8 @@ import org.eclipse.microprofile.config.inject.ConfigProperty;
 import io.fabric8.kubernetes.api.model.Pod;
 
 import java.util.Arrays;
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -318,6 +320,32 @@ public class K8sPupsActorSystem {
         }
     }
 
+    /** The running node Pods (label {@code parent-session}) by the session they are nodes of. */
+    static Map<String, List<Pod>> runningNodePodsBySession(List<Pod> pods) {
+        Map<String, List<Pod>> result = new HashMap<>();
+        for (Pod pod : pods) {
+            Map<String, String> labels = pod.getMetadata().getLabels();
+            String parent = labels == null ? null : labels.get(com.scivicslab.k8spups.k8s.K8sApiClient.PARENT_SESSION_LABEL);
+            if (parent != null && isRunning(pod)) result.computeIfAbsent(parent, p -> new ArrayList<>()).add(pod);
+        }
+        return result;
+    }
+
+    /** The sessions whose own Pod (not a node Pod) is running. */
+    static Set<String> runningSessionPods(List<Pod> pods) {
+        Set<String> result = new HashSet<>();
+        for (Pod pod : pods) {
+            Map<String, String> labels = pod.getMetadata().getLabels();
+            if (labels == null || labels.get(com.scivicslab.k8spups.k8s.K8sApiClient.PARENT_SESSION_LABEL) != null) continue;
+            if (labels.get("session") != null && isRunning(pod)) result.add(labels.get("session"));
+        }
+        return result;
+    }
+
+    private static boolean isRunning(Pod pod) {
+        return pod.getStatus() != null && "Running".equals(pod.getStatus().getPhase());
+    }
+
     private void reconcileOrphanedResources() {
         LOG.info("Starting orphan resource reconciliation...");
         try {
@@ -337,12 +365,32 @@ public class K8sPupsActorSystem {
                 if (sid != null) podSessionIds.add(sid);
             }
 
+            // The node Pods of the sessions (label parent-session) are taken over by their session, not on their own
+            Map<String, List<Pod>> runningNodesOf = runningNodePodsBySession(managedPods);
+            Set<String> runningSessions = runningSessionPods(managedPods);
+
             // Restore Running Pods, delete non-Running Pods
             int restored = 0;
             int deleted = 0;
             Set<String> takenOver = new HashSet<>();
             for (Pod pod : managedPods) {
                 Map<String, String> labels = pod.getMetadata().getLabels();
+                String parentSession = labels.get(com.scivicslab.k8spups.k8s.K8sApiClient.PARENT_SESSION_LABEL);
+                if (parentSession != null) {
+                    // A node Pod: taken over with its session; deleted when it is not running or its session is gone
+                    boolean nodeRunning = pod.getStatus() != null && "Running".equals(pod.getStatus().getPhase());
+                    if (nodeRunning && runningSessions.contains(parentSession)) {
+                        takenOver.add(labels.get("session"));
+                    } else {
+                        LOG.info("Deleting node Pod " + pod.getMetadata().getName() + " (session " + parentSession
+                            + (nodeRunning ? " is gone)" : " not running)"));
+                        try { k8sClient.deletePod(pod.getMetadata().getName()); } catch (Exception e) {
+                            LOG.warning("Failed to delete node Pod " + pod.getMetadata().getName() + ": " + e.getMessage());
+                        }
+                        deleted++;
+                    }
+                    continue;
+                }
                 String sessionId = labels.get("session");
                 String toolName = labels.get("tool");
                 String userLabel = labels.get("user");
@@ -359,7 +407,8 @@ public class K8sPupsActorSystem {
                 if (running) {
                     // Restore this session
                     ActorRef<SessionManager> sessionManager = getSessionManager();
-                    sessionManager.tell(sm -> sm.restoreSession(sessionManager, sessionId, userId, toolName, pod));
+                    List<Pod> nodePods = runningNodesOf.getOrDefault(sessionId, List.of());
+                    sessionManager.tell(sm -> sm.restoreSession(sessionManager, sessionId, userId, toolName, pod, nodePods));
                     takenOver.add(sessionId);
                     restored++;
                 } else {

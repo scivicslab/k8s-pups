@@ -77,6 +77,15 @@ public record SessionInfo(
             additionalMounts, toolConfigEnv);
     }
 
+    /**
+     * The session of a node Pod of this session: the node's own session id and plugin, everything else (the user, the
+     * storage, the mounts, the form's values, the S3 settings) as this session's.
+     */
+    public SessionInfo forNode(com.scivicslab.k8spups.plugin.NodePodPlugin node) {
+        return new SessionInfo(node.nodeSessionId(), userId, node, allowedProjects, labId, null, userParams,
+            userStoragePreference, userStorageType, additionalMounts, toolConfigEnv);
+    }
+
     public String podName() {
         return "pups-" + toolPlugin.name() + "-" + sessionId;
     }

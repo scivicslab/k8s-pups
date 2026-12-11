@@ -105,6 +105,8 @@ public class K8sApiClient {
     // overridden at runtime from a mounted ConfigMap (ToolImageReferencing_260630_oo01),
     // so bumping a tool image needs no controller rebuild.
     private final com.scivicslab.k8spups.plugin.ToolImageResolver imageResolver;
+    /** Whether a session's Pod group gets a NetworkPolicy of its own (TRE, whose user Pods deny all by default). */
+    private final boolean podGroupNetworkPolicy;
 
     public K8sApiClient(String userPodsNamespace, String httpRouteNamespace, List<String> gatewayNames,
                         String oidcIssuer, String oidcAuthorizationEndpoint, String oidcTokenEndpoint,
@@ -132,6 +134,7 @@ public class K8sApiClient {
         this.controllerUrl = controllerUrl;
         var cfg = org.eclipse.microprofile.config.ConfigProvider.getConfig();
         this.datasetNfsServer = cfg.getOptionalValue("k8spups.dataset.nfs-server", String.class).orElse("");
+        this.podGroupNetworkPolicy = cfg.getOptionalValue("k8spups.slurm.network-policy", Boolean.class).orElse(false);
         this.datasetBasePath = cfg.getOptionalValue("k8spups.dataset.base-path", String.class).orElse("");
         this.datasetRootStorageClass = cfg.getOptionalValue("k8spups.dataset.root-storage-class", String.class).orElse("");
         this.datasetRootStorageSize = cfg.getOptionalValue("k8spups.dataset.root-storage-size", String.class)
@@ -278,12 +281,23 @@ public class K8sApiClient {
         return Base64.getEncoder().encodeToString(text.getBytes(java.nio.charset.StandardCharsets.UTF_8));
     }
 
-    /** Delete all pods with the given session label (used by orphan cleanup). */
+    /**
+     * Delete all pods with the given session label (used by orphan cleanup), and the node Pods of the session and the
+     * NetworkPolicy of its Pod group, if it had them.
+     */
     public void deleteOrphanedPodBySession(String sessionId) {
         client.pods().inNamespace(userPodsNamespace)
             .withLabel("session", sessionId)
             .delete();
+        client.pods().inNamespace(userPodsNamespace)
+            .withLabel(PARENT_SESSION_LABEL, sessionId)
+            .delete();
         client.secrets().inNamespace(userPodsNamespace).withLabel("session", sessionId).delete();
+        try {
+            deletePodGroupNetworkPolicy(sessionId);
+        } catch (Exception e) {
+            LOG.warning("Failed to delete the NetworkPolicy of orphaned session " + sessionId + ": " + e.getMessage());
+        }
         LOG.info("Orphaned pod(s) deleted for session: " + sessionId);
     }
 
@@ -1819,17 +1833,47 @@ public class K8sApiClient {
             ? info.userStorageType()
             : System.getenv().getOrDefault("K8SPUPS_DEFAULT_STORAGE_TYPE", "posix");
 
-        Map<String, String> labels = Map.of(
-            "app", "k8s-pups-user",
-            "managed-by", "k8s-pups",
-            "tool", plugin.name(),
-            "session", info.sessionId(),
-            "user", UserKey.encode(info.userId()),
-            "storage-type", storageType
-        );
+        Map<String, String> labels = podLabels(info, storageType);
 
         return buildSingleContainerPod(info, plugin, envVars, profileRequests, profileLimits,
             storageType, labels);
+    }
+
+    /** The label that every Pod of a session with node Pods carries: the session's own Pod and its nodes. */
+    public static final String POD_GROUP_LABEL = "pod-group";
+    /** The label of a node Pod: the session it is a node of. */
+    public static final String PARENT_SESSION_LABEL = "parent-session";
+    /** The label of a node Pod: its number, from 1. */
+    public static final String NODE_INDEX_LABEL = "node-index";
+
+    /**
+     * The labels of a session's Pod. A node Pod (see {@link com.scivicslab.k8spups.plugin.NodePodPlugin}) has its own
+     * session label (the session id of its own Session actor), so that the Service of the session, which selects on
+     * {@code session}, never sends to it; it is tied to its session by {@code parent-session} and {@code pod-group}.
+     */
+    static Map<String, String> podLabels(SessionInfo info, String storageType) {
+        ToolPlugin plugin = info.toolPlugin();
+        Map<String, String> labels = new java.util.LinkedHashMap<>();
+        labels.put("app", "k8s-pups-user");
+        labels.put("managed-by", "k8s-pups");
+        labels.put("tool", plugin.name());
+        labels.put("session", info.sessionId());
+        labels.put("user", UserKey.encode(info.userId()));
+        labels.put("storage-type", storageType);
+        if (plugin instanceof com.scivicslab.k8spups.plugin.NodePodPlugin node) {
+            labels.put(PARENT_SESSION_LABEL, node.parentSessionId());
+            labels.put(NODE_INDEX_LABEL, String.valueOf(node.index()));
+            labels.put(POD_GROUP_LABEL, node.parentSessionId());
+        } else if (plugin.formsPodGroup()) {
+            labels.put(POD_GROUP_LABEL, info.sessionId());
+        }
+        return labels;
+    }
+
+    /** The Pod whose S3 credentials Secret a Pod mounts: its own, or its session's for a node Pod. */
+    static String s3CredentialsPodName(SessionInfo info) {
+        return info.toolPlugin() instanceof com.scivicslab.k8spups.plugin.NodePodPlugin node
+            ? node.parentPodName() : info.podName();
     }
 
     /**
@@ -1968,7 +2012,7 @@ public class K8sApiClient {
             volumes.add(new VolumeBuilder().withName(S3_VOLUME)
                 .withNewEmptyDir().withSizeLimit(new Quantity("1Mi")).endEmptyDir().build());
             volumes.add(new VolumeBuilder().withName(S3_CREDENTIALS_VOLUME)
-                .withNewSecret().withSecretName(s3SecretName(info.podName())).endSecret().build());
+                .withNewSecret().withSecretName(s3SecretName(s3CredentialsPodName(info))).endSecret().build());
             mounts.add(new VolumeMountBuilder().withName(S3_VOLUME).withMountPath(s3Path)
                 .withMountPropagation("HostToContainer").withReadOnly(true).build());
             mounts.add(new VolumeMountBuilder().withName(S3_CREDENTIALS_VOLUME)
@@ -2051,10 +2095,10 @@ public class K8sApiClient {
                     .withName("tool")
                     .withImage(imageResolver.resolve(plugin))
                     .withCommand(plugin.containerCommand().isEmpty() ? null : plugin.containerCommand())
-                    .addNewPort()
-                        .withContainerPort(plugin.containerPort())
-                        .withProtocol("TCP")
-                    .endPort()
+                    .withPorts(plugin.containerPort() > 0
+                        ? List.of(new io.fabric8.kubernetes.api.model.ContainerPortBuilder()
+                            .withContainerPort(plugin.containerPort()).withProtocol("TCP").build())
+                        : List.of())
                     .withEnv(envVars)
                     .withNewResources()
                         .withRequests(requests)
@@ -2068,6 +2112,15 @@ public class K8sApiClient {
                 .withRestartPolicy("Never")
             .endSpec();
 
+        // The tool's own first step and its other containers: the tool's image, environment, mounts and security context
+        SecurityContext toolSecurity = buildContainerSecurityContext(plugin, plugin.readOnlyRootFilesystem());
+        String toolImage = imageResolver.resolve(plugin);
+        var toolInit = initContainerOf(plugin, toolImage, envVars, mounts, toolSecurity);
+        if (toolInit != null) initContainers.add(toolInit);
+        for (var extra : extraContainersOf(plugin, toolImage, envVars, mounts, toolSecurity)) {
+            podBuilder.editSpec().addToContainers(extra).endSpec();
+        }
+
         if (!initContainers.isEmpty()) {
             podBuilder.editSpec().withInitContainers(initContainers).endSpec();
         }
@@ -2076,6 +2129,105 @@ public class K8sApiClient {
         }
 
         return podBuilder.build();
+    }
+
+    /** The init container of the tool's own first step ({@link ToolPlugin#initCommand()}), or null for none. */
+    static io.fabric8.kubernetes.api.model.Container initContainerOf(ToolPlugin plugin, String image,
+            List<EnvVar> envVars, List<VolumeMount> mounts, SecurityContext security) {
+        if (plugin.initCommand().isEmpty()) return null;
+        return sameAsTool("tool-init", plugin.initCommand(), image, envVars, mounts, security,
+            Map.of("cpu", "50m", "memory", "64Mi"), Map.of("cpu", "500m", "memory", "256Mi"));
+    }
+
+    /** The containers of the session's Pod besides the tool container ({@link ToolPlugin#extraContainers()}). */
+    static List<io.fabric8.kubernetes.api.model.Container> extraContainersOf(ToolPlugin plugin, String image,
+            List<EnvVar> envVars, List<VolumeMount> mounts, SecurityContext security) {
+        List<io.fabric8.kubernetes.api.model.Container> result = new ArrayList<>();
+        for (com.scivicslab.k8spups.plugin.ExtraContainer extra : plugin.extraContainers()) {
+            result.add(sameAsTool(extra.name(), extra.command(), image, envVars, mounts, security,
+                extra.requests(), extra.limits()));
+        }
+        return result;
+    }
+
+    /** A container that runs the tool's image with another command, the tool container's env, mounts and rights. */
+    static io.fabric8.kubernetes.api.model.Container sameAsTool(String name, List<String> command, String image,
+            List<EnvVar> envVars, List<VolumeMount> mounts, SecurityContext security,
+            Map<String, String> requests, Map<String, String> limits) {
+        Map<String, Quantity> req = new HashMap<>();
+        requests.forEach((k, v) -> req.put(k, new Quantity(v)));
+        Map<String, Quantity> lim = new HashMap<>();
+        limits.forEach((k, v) -> lim.put(k, new Quantity(v)));
+        return new io.fabric8.kubernetes.api.model.ContainerBuilder()
+            .withName(name)
+            .withImage(image)
+            .withCommand(command)
+            .withEnv(envVars)
+            .withNewResources().withRequests(req).withLimits(lim).endResources()
+            .withVolumeMounts(mounts)
+            .withSecurityContext(security)
+            .build();
+    }
+
+    /** The name of the NetworkPolicy of a session's Pod group. */
+    public static String podGroupNetworkPolicyName(String sessionId) {
+        return "slurm-" + sessionId;
+    }
+
+    /** The Slurm ports the Pods of one session's group may use between themselves: slurmctld and slurmd. */
+    static final List<Integer> POD_GROUP_PORTS = List.of(6817, 6818);
+
+    /**
+     * The NetworkPolicy that lets the Pods of one session's group reach each other on the Slurm ports, and nothing else:
+     * the selector and both peers are the session's {@code pod-group} label, with no {@code ipBlock} and no
+     * {@code namespaceSelector}. It adds no way out of the namespace and none to the controller; in a namespace whose
+     * default is to deny all, the Pods keep every other rule they had.
+     */
+    public static io.fabric8.kubernetes.api.model.networking.v1.NetworkPolicy podGroupNetworkPolicy(String namespace,
+            String sessionId) {
+        Map<String, String> group = Map.of(POD_GROUP_LABEL, sessionId);
+        List<io.fabric8.kubernetes.api.model.networking.v1.NetworkPolicyPort> ports = POD_GROUP_PORTS.stream()
+            .map(p -> new io.fabric8.kubernetes.api.model.networking.v1.NetworkPolicyPortBuilder()
+                .withProtocol("TCP").withPort(new IntOrString(p)).build())
+            .toList();
+        var peer = new io.fabric8.kubernetes.api.model.networking.v1.NetworkPolicyPeerBuilder()
+            .withNewPodSelector().withMatchLabels(group).endPodSelector().build();
+        return new io.fabric8.kubernetes.api.model.networking.v1.NetworkPolicyBuilder()
+            .withNewMetadata()
+                .withName(podGroupNetworkPolicyName(sessionId))
+                .withNamespace(namespace)
+                .addToLabels("managed-by", "k8s-pups")
+                .addToLabels("session", sessionId)
+            .endMetadata()
+            .withNewSpec()
+                .withNewPodSelector().withMatchLabels(group).endPodSelector()
+                .withPolicyTypes("Ingress", "Egress")
+                .addNewIngress().withFrom(peer).withPorts(ports).endIngress()
+                .addNewEgress().withTo(peer).withPorts(ports).endEgress()
+            .endSpec()
+            .build();
+    }
+
+    /** True when this deployment gives each Pod group a NetworkPolicy ({@code k8spups.slurm.network-policy}; TRE only). */
+    public boolean podGroupNetworkPolicyEnabled() {
+        return podGroupNetworkPolicy;
+    }
+
+    /** Creates the NetworkPolicy of a session's Pod group, unless it is there already (a restore). */
+    public void ensurePodGroupNetworkPolicy(String sessionId) {
+        if (!podGroupNetworkPolicy) return;
+        var policies = client.network().v1().networkPolicies().inNamespace(userPodsNamespace);
+        if (policies.withName(podGroupNetworkPolicyName(sessionId)).get() != null) return;
+        policies.resource(podGroupNetworkPolicy(userPodsNamespace, sessionId)).create();
+        LOG.info("NetworkPolicy created: " + podGroupNetworkPolicyName(sessionId));
+    }
+
+    /** Deletes the NetworkPolicy of a session's Pod group; returns when the request is done. */
+    public void deletePodGroupNetworkPolicy(String sessionId) {
+        if (!podGroupNetworkPolicy) return;
+        client.network().v1().networkPolicies().inNamespace(userPodsNamespace)
+            .withName(podGroupNetworkPolicyName(sessionId)).delete();
+        LOG.info("NetworkPolicy deleted: " + podGroupNetworkPolicyName(sessionId));
     }
 
     /**

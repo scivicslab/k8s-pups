@@ -5,6 +5,7 @@ import com.scivicslab.k8spups.k8s.K8sApiClient;
 import com.scivicslab.k8spups.k8s.MountSpec;
 import com.scivicslab.k8spups.k8s.SessionInfo;
 import com.scivicslab.k8spups.plugin.ConnectionType;
+import com.scivicslab.k8spups.plugin.NodePodPlugin;
 import com.scivicslab.k8spups.plugin.ResourceProfile;
 import com.scivicslab.k8spups.plugin.ToolPlugin;
 import com.scivicslab.k8spups.usage.CpuQuantity;
@@ -60,6 +61,17 @@ public class Session {
     /** Keeps the billing records of the Pods; null when there is none (the session then records nothing). */
     private final ActorRef<PodUsageService> usage;
 
+    /** The prefix of the actor name of a node Pod's Session, a child of this session's actor. */
+    static final String NODE_PREFIX = "node-";
+    /** This session's actor, once started or restored; the parent of the node Pods' Session actors. */
+    private ActorRef<Session> self;
+    /**
+     * The node Pods of this session (see {@link ToolPlugin#nodePlugins}), by the session id of each one's own Session
+     * actor. Each node's actor starts, watches, bills and stops its own Pod; this session starts them after its own Pod
+     * and stops them all before deleting its own Pod.
+     */
+    private final Map<String, ActorRef<Session>> nodes = new java.util.LinkedHashMap<>();
+
     public Session(SessionInfo info, K8sApiClient k8sClient) {
         this(info, k8sClient, null);
     }
@@ -78,6 +90,7 @@ public class Session {
      * Takes self reference so pod watch events are routed through the actor message queue.
      */
     public void start(ActorRef<Session> self) {
+        this.self = self;
         LOG.info("Starting session: user=" + info.userId()
             + ", tool=" + info.toolPlugin().name()
             + ", session=" + info.sessionId());
@@ -164,13 +177,14 @@ public class Session {
             // which enforces ownership before proxying to the pod Service.
             // Runs on this actor's virtual thread, so waiting for the API server here blocks nothing else.
             k8sClient.createPod(info);
-            k8sClient.createService(info);
+            if (hasService()) k8sClient.createService(info);
             recordCreated();
 
             // Route pod watch events through the actor message queue via self.tell(),
             // ensuring onPodEvent runs on the actor's virtual thread (not fabric8's watch thread).
             podWatch = k8sClient.watchPod(info.podName(),
                 (action, pod) -> self.tell(sa -> sa.onPodEvent(action, pod)));
+            startNodes(self);
         } catch (Exception ex) {
             LOG.severe("Failed to start session " + info.sessionId() + ": " + ex.getMessage());
             state = SessionState.FAILED;
@@ -182,6 +196,15 @@ public class Session {
      * Re-creates Service and HTTPRoute if they are missing (e.g. after controller restart).
      */
     public void attachToExisting(ActorRef<Session> self, Pod pod) {
+        attachToExisting(self, pod, List.of());
+    }
+
+    /**
+     * As above, and takes over the session's running node Pods: each gets a Session actor of its own again, a child of
+     * this one, from its {@code node-index} label.
+     */
+    public void attachToExisting(ActorRef<Session> self, Pod pod, List<Pod> nodePods) {
+        this.self = self;
         LOG.info("Restoring session: user=" + info.userId()
             + ", tool=" + info.toolPlugin().name()
             + ", session=" + info.sessionId());
@@ -215,11 +238,14 @@ public class Session {
 
         // Re-create Service if missing (may have been lost on controller restart).
         // No per-session HTTPRoute is needed; the controller catch-all handles routing.
-        try {
-            k8sClient.ensureService(info);
-        } catch (Exception e) {
-            LOG.warning("Failed to ensure Service for " + info.sessionId() + ": " + e.getMessage());
+        if (hasService()) {
+            try {
+                k8sClient.ensureService(info);
+            } catch (Exception e) {
+                LOG.warning("Failed to ensure Service for " + info.sessionId() + ": " + e.getMessage());
+            }
         }
+        attachNodes(self, nodePods);
 
         // Set up pod watch for ongoing status monitoring
         try {
@@ -254,6 +280,8 @@ public class Session {
      * @param reason why the session ends; it is kept with the billing record of the Pod
      */
     public void stop(String reason) {
+        // The nodes go first, also when this session's own Pod is already gone (deleted by somebody else)
+        stopNodes(reason);
         if (state == SessionState.STOPPING || state == SessionState.STOPPED) {
             return;
         }
@@ -265,16 +293,15 @@ public class Session {
             podWatch = null;
         }
 
-        try {
-            k8sClient.deleteService(info.serviceName());
-        } catch (Exception e) {
-            LOG.warning("Failed to delete Service for " + info.sessionId() + ": " + e.getMessage());
+        if (hasService()) {
+            try {
+                k8sClient.deleteService(info.serviceName());
+            } catch (Exception e) {
+                LOG.warning("Failed to delete Service for " + info.sessionId() + ": " + e.getMessage());
+            }
         }
-        try {
-            k8sClient.deletePod(info.podName());
-        } catch (Exception e) {
-            LOG.warning("Failed to delete Pod " + info.podName() + " (and its S3 Secret) for " + info.sessionId() + ": " + e);
-        }
+        deleteOwnPod();
+        deleteNetworkPolicy();
         recordEnded(reason);
 
         state = SessionState.STOPPED;
@@ -325,7 +352,7 @@ public class Session {
     /** Return current session status. */
     public SessionStatus getStatus() {
         String url = null;
-        if (state == SessionState.READY && info.toolPlugin().connectionType() == ConnectionType.HTTP) {
+        if (state == SessionState.READY && hasService() && info.toolPlugin().connectionType() == ConnectionType.HTTP) {
             url = SessionPath.of(info.sessionId()) + "/";
         }
         return new SessionStatus(
@@ -336,8 +363,141 @@ public class Session {
             info.podName(),
             url,
             memo,
-            info.userStorageType()
+            info.userStorageType(),
+            nodePodStates()
         );
+    }
+
+    /** Deletes this session's own Pod (and its S3 Secret); a failure is logged with the Pod's name. */
+    void deleteOwnPod() {
+        try {
+            k8sClient.deletePod(info.podName());
+        } catch (Exception e) {
+            LOG.warning("Failed to delete Pod " + info.podName() + " (and its S3 Secret) for " + info.sessionId() + ": " + e);
+        }
+    }
+
+    /** One line per node Pod: its name and its state. */
+    List<String> nodePodStates() {
+        List<String> lines = new ArrayList<>();
+        for (Map.Entry<String, ActorRef<Session>> node : nodes.entrySet()) {
+            try {
+                SessionStatus s = node.getValue().ask(Session::getStatus).get(5, java.util.concurrent.TimeUnit.SECONDS);
+                lines.add(s.podName() + " " + s.state());
+            } catch (Exception e) {
+                lines.add(node.getKey() + " UNKNOWN");
+            }
+        }
+        return lines;
+    }
+
+    /** The session ids of this session's Pods: its own and its nodes' (for the billing records seen alive). */
+    public Set<String> podSessionIds() {
+        Set<String> ids = new java.util.LinkedHashSet<>();
+        ids.add(info.sessionId());
+        ids.addAll(nodes.keySet());
+        return ids;
+    }
+
+    /** The session ids of the node Pods' Session actors. */
+    public Set<String> nodeSessionIds() {
+        return new java.util.LinkedHashSet<>(nodes.keySet());
+    }
+
+    /** A node Pod has no port and so no Service; every other session's Pod has one. */
+    private boolean hasService() {
+        return info.toolPlugin().containerPort() > 0;
+    }
+
+    /** Starts the node Pods of the session, each by a Session actor of its own, after the Pod group's NetworkPolicy. */
+    void startNodes(ActorRef<Session> self) {
+        this.self = self;
+        List<NodePodPlugin> plugins = info.toolPlugin().nodePlugins(info.sessionId(), info.podName(), info.userParams());
+        if (plugins.isEmpty()) return;
+        ensureNetworkPolicy();
+        for (NodePodPlugin node : plugins) {
+            SessionInfo nodeInfo = info.forNode(node);
+            ActorRef<Session> ref = self.createChild(NODE_PREFIX + nodeInfo.sessionId(), newNodeSession(nodeInfo));
+            nodes.put(nodeInfo.sessionId(), ref);
+            ref.tell(s -> s.start(ref));
+        }
+        LOG.info("Session " + info.sessionId() + ": " + plugins.size() + " node Pod(s) started");
+    }
+
+    /** Takes over the running node Pods of a restored session. */
+    void attachNodes(ActorRef<Session> self, List<Pod> nodePods) {
+        this.self = self;
+        if (nodePods == null || nodePods.isEmpty()) return;
+        ensureNetworkPolicy();
+        for (Pod nodePod : nodePods) {
+            Map<String, String> labels = nodePod.getMetadata().getLabels();
+            int index;
+            try {
+                index = Integer.parseInt(labels.get(K8sApiClient.NODE_INDEX_LABEL));
+            } catch (RuntimeException e) {
+                LOG.warning("Node Pod without a node number, not taken over: " + nodePod.getMetadata().getName());
+                continue;
+            }
+            NodePodPlugin node = info.toolPlugin().nodePlugin(info.sessionId(), info.podName(), index);
+            if (node == null) {
+                LOG.warning("Tool " + info.toolPlugin().name() + " has no node Pods; not taken over: "
+                    + nodePod.getMetadata().getName());
+                continue;
+            }
+            SessionInfo nodeInfo = info.forNode(node);
+            ActorRef<Session> ref = self.createChild(NODE_PREFIX + nodeInfo.sessionId(), newNodeSession(nodeInfo));
+            nodes.put(nodeInfo.sessionId(), ref);
+            ref.tell(s -> s.attachToExisting(ref, nodePod));
+        }
+        LOG.info("Session " + info.sessionId() + ": " + nodes.size() + " node Pod(s) taken over");
+    }
+
+    /** The Session of one node Pod; replaced in the tests by one that does not reach Kubernetes. */
+    Session newNodeSession(SessionInfo nodeInfo) {
+        return new Session(nodeInfo, k8sClient, usage);
+    }
+
+    /**
+     * Stops every node Pod and waits for each: the node's actor deletes its Pod and ends its billing record. Then its
+     * actor is closed and taken out of this actor's children.
+     */
+    void stopNodes(String reason) {
+        for (Map.Entry<String, ActorRef<Session>> node : nodes.entrySet()) {
+            ActorRef<Session> ref = node.getValue();
+            try {
+                ref.tell(s -> s.stop(reason)).get();
+            } catch (Exception e) {
+                LOG.warning("Error stopping node " + node.getKey() + " of " + info.sessionId() + ": " + e.getMessage());
+            }
+            ref.close();
+            if (self != null) self.getNamesOfChildren().remove(NODE_PREFIX + node.getKey());
+        }
+        if (!nodes.isEmpty()) LOG.info("Session " + info.sessionId() + ": " + nodes.size() + " node Pod(s) stopped");
+        nodes.clear();
+    }
+
+    /** The NetworkPolicy of the session's Pod group (only where the deployment asks for one: TRE). */
+    void ensureNetworkPolicy() {
+        if (!ownsPodGroup()) return;
+        try {
+            k8sClient.ensurePodGroupNetworkPolicy(info.sessionId());
+        } catch (Exception e) {
+            LOG.warning("Failed to create the NetworkPolicy of " + info.sessionId() + ": " + e.getMessage());
+        }
+    }
+
+    void deleteNetworkPolicy() {
+        if (!ownsPodGroup()) return;
+        try {
+            k8sClient.deletePodGroupNetworkPolicy(info.sessionId());
+        } catch (Exception e) {
+            LOG.warning("Failed to delete the NetworkPolicy of " + info.sessionId() + ": " + e.getMessage());
+        }
+    }
+
+    /** True for the session whose own Pod heads a Pod group (not for its nodes). */
+    private boolean ownsPodGroup() {
+        return info.toolPlugin().formsPodGroup() && !(info.toolPlugin() instanceof NodePodPlugin);
     }
 
     public SessionState getState() {
@@ -534,7 +694,7 @@ public class Session {
      * user would see an error on the first Open). Batch jobs listen on no port and are ready at once.
      */
     private void podIsReady() {
-        if (info.toolPlugin().batchMode() || k8sClient == null) {
+        if (info.toolPlugin().batchMode() || k8sClient == null || !hasService()) {
             becomeReady();
             LOG.info("Session ready: " + info.sessionId());
             return;
@@ -596,8 +756,11 @@ public class Session {
             podWatch = null;
         }
         state = SessionState.STOPPED;
-        deleteServiceOfGonePod();
+        if (hasService()) deleteServiceOfGonePod();
         recordEnded(PodEndReason.DELETED_EXTERNALLY);
+        // The nodes of a session whose own Pod is gone have nothing to serve; they go with it
+        stopNodes(PodEndReason.DELETED_EXTERNALLY);
+        deleteNetworkPolicy();
     }
 
     /** Deletes the Service of the Pod that is gone. Kubernetes does not report an error when the Service does not exist. */

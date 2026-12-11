@@ -508,6 +508,12 @@ public class SessionManager {
      */
     public void restoreSession(ActorRef<SessionManager> self,
                                 String sessionId, String userId, String toolName, Pod pod) {
+        restoreSession(self, sessionId, userId, toolName, pod, List.of());
+    }
+
+    /** As above, with the running node Pods of the session, which its Session actor takes over as its children. */
+    public void restoreSession(ActorRef<SessionManager> self,
+                                String sessionId, String userId, String toolName, Pod pod, List<Pod> nodePods) {
         ToolPlugin plugin = plugins.get(toolName);
         if (plugin == null) {
             LOG.warning("Cannot restore session " + sessionId + ": unknown tool '" + toolName + "'");
@@ -543,7 +549,7 @@ public class SessionManager {
         ActorRef<Session> childRef = self.createChild(CHILD_PREFIX + sessionId, actor);
 
         // Attach to existing Pod (async)
-        childRef.tell(sa -> sa.attachToExisting(childRef, pod));
+        childRef.tell(sa -> sa.attachToExisting(childRef, pod, nodePods));
 
         LOG.info("Session restored: user=" + userId + ", tool=" + toolName + ", session=" + sessionId);
     }
@@ -707,16 +713,26 @@ public class SessionManager {
         // Fire all ask() calls in parallel — each ask is queued in its Session's mailbox
         Map<String, CompletableFuture<String>> futures = new HashMap<>();
         Map<String, CompletableFuture<Boolean>> podsDeletedByOthers = new HashMap<>();
+        List<CompletableFuture<Set<String>>> podSessionIds = new ArrayList<>();
         for (ActorRef<Session> ref : sessions(self)) {
             futures.put(sessionIdOf(ref),
                 ref.ask(sa -> sa.stopReason(timeouts)));
             podsDeletedByOthers.put(sessionIdOf(ref), ref.ask(Session::podWasDeletedExternally));
+            podSessionIds.add(ref.ask(Session::podSessionIds));
         }
         // Tell the billing records that these sessions are alive now: a session whose Pod vanishes while no controller
-        // runs is ended at this time (see PodUsageService.endOpenExcept)
+        // runs is ended at this time (see PodUsageService.endOpenExcept). A session with node Pods has a billing record
+        // for each of them too.
         ActorRef<PodUsageService> usage = podUsage(self);
         if (usage != null) {
             Set<String> alive = new java.util.HashSet<>(futures.keySet());
+            for (CompletableFuture<Set<String>> ids : podSessionIds) {
+                try {
+                    alive.addAll(ids.get());
+                } catch (Exception e) {
+                    LOG.warning("Could not read the Pods of a session: " + e.getMessage());
+                }
+            }
             usage.tell(u -> u.seen(alive));
         }
         // Collect results
