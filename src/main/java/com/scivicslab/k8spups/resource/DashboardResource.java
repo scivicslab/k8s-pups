@@ -456,7 +456,9 @@ public class DashboardResource {
                                   @FormParam("extraType_2") String extraType2,
                                   @FormParam("userParam_0") String userParam0,
                                   @FormParam("userParam_1") String userParam1,
-                                  @FormParam("userParam_2") String userParam2) {
+                                  @FormParam("userParam_2") String userParam2,
+                                  @FormParam("userParam_3") String userParam3,
+                                  @FormParam("userParam_4") String userParam4) {
         String userId = getCurrentUsername();
         ActorRef<SessionManager> sm = actorSystem.getSessionManager();
 
@@ -469,7 +471,7 @@ public class DashboardResource {
 
         // Resolve user-provided parameters to env var name -> value map
         Map<String, String> userParams = resolveUserParams(
-            toolName, userParam0, userParam1, userParam2);
+            toolName, userParam0, userParam1, userParam2, userParam3, userParam4);
 
         // A value the tool does not accept never reaches a Pod; the user is told on the dashboard
         try {
@@ -1050,7 +1052,13 @@ public class DashboardResource {
     }
 
     /**
-     * Maps form field values (userParam_0, _1, _2) to env var names
+     * How many fields of a tool's own form ({@code userParam_0} to {@code userParam_4}) the launch reads; a tool must not
+     * declare more {@link ToolPlugin#userParameters()}, or the last ones are dropped without a word (see the test).
+     */
+    static final int FORM_USER_PARAMETERS = 5;
+
+    /**
+     * Maps form field values (userParam_0 to _4) to env var names
      * defined in the tool's userParameters().
      */
     private Map<String, String> resolveUserParams(String toolName,
