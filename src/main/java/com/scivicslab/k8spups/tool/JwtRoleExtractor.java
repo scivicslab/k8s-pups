@@ -45,7 +45,11 @@ public class JwtRoleExtractor {
         Object rolesObj = claimMap.get("roles");
         if (rolesObj instanceof List<?> list) {
             for (Object r : list) {
-                if (r instanceof String s && !target.contains(s)) {
+                // A role is a String in a plain map, and a jakarta.json JsonString in the claim of a real ID token
+                // (idToken.getClaim("realm_access") is a JsonObject whose "roles" is a JsonArray).
+                String s = r instanceof String str ? str
+                    : r instanceof jakarta.json.JsonString js ? js.getString() : null;
+                if (s != null && !target.contains(s)) {
                     target.add(s);
                 }
             }
