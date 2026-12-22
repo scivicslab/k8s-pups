@@ -1,0 +1,4 @@
+#!/bin/sh
+# Starts Google Antigravity. The tool Pod drops all capabilities and cannot create the user namespaces that Chromium's
+# sandbox needs, so the sandbox is off; the Pod is the isolation boundary. /dev/shm of a Pod is small (64 MiB).
+exec /opt/antigravity/antigravity-app --no-sandbox --disable-dev-shm-usage "$@"

@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Antigravity
+Comment=Google Antigravity (sign in with your Google account)
+Exec=/usr/local/bin/antigravity
+Terminal=false
+Categories=Development;
