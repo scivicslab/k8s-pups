@@ -39,6 +39,27 @@ telemetry:
     send: false
 YAML
 } > "$HERMES_HOME/config.yaml"
+# The settings of OpenCode: the GPU broker as an OpenAI-compatible provider, with the model of Hermes Agent as the default
+# and GLM as a second choice. They are written here at every start for the same reason as above; the user's own
+# ~/.config/opencode is left alone, and OPENCODE_CONFIG (passed on to the shell of ttyd) points OpenCode at this file.
+export OPENCODE_CONFIG=/home/pod-user/.opencode-run/opencode.json
+mkdir -p "$(dirname "$OPENCODE_CONFIG")"
+if [ -n "${HERMES_BASE_URL:-}" ]; then
+  jq -n --arg url "$HERMES_BASE_URL" --arg model "${HERMES_MODEL:-}" '{
+    "$schema": "https://opencode.ai/config.json",
+    model: "gpu-broker/default",
+    providers: {
+      "gpu-broker": {
+        package: "@opencode/ai/providers/openai-compatible",
+        settings: { baseURL: $url, apiKey: "local" },
+        models: {
+          default: { modelID: $model, name: $model, capabilities: { tools: true } },
+          glm: { modelID: "GLM-5.3-Flash-Uncensored", name: "GLM-5.3-Flash-Uncensored", capabilities: { tools: true } }
+        }
+      }
+    }
+  }' > "$OPENCODE_CONFIG"
+fi
 cp /etc/motd-terminal /tmp/motd 2>/dev/null
 # rendererType=dom draws the text as page elements, so that it can be selected, searched and read by a test.
 exec ttyd -W -p 8080 -t rendererType=dom -t disableLeaveAlert=true -t fontSize=15 \

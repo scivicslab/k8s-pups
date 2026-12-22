@@ -23,6 +23,13 @@ RUN curl -fsSL https://hermes-agent.nousresearch.com/install.sh \
  && chmod -R a+rwX /home/pod-user
 ENV PATH=/home/pod-user/.local/bin:${PATH}
 
+# OpenCode, the coding agent, installed the same way as the user 1000 and pinned to one version. entrypoint.sh writes its
+# settings (the GPU broker and the models) to a file of its own and points OPENCODE_CONFIG at it.
+ARG OPENCODE_VERSION=2.6.7
+RUN curl -fsSL https://opencode.ai/v2/install | bash -s -- --version ${OPENCODE_VERSION} --no-modify-path \
+ && chmod -R a+rwX /home/pod-user
+ENV PATH=/home/pod-user/.opencode/bin:${PATH}
+
 COPY entrypoint.sh /usr/local/bin/entrypoint.sh
 COPY motd.txt /etc/motd-terminal
 
