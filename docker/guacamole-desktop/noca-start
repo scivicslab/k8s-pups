@@ -1,0 +1,81 @@
+#!/bin/bash
+# Starts the three NVIDIA NOCA control services of this desktop (computer 8000, browser 8001, terminal 8002) in the
+# background, listening on 127.0.0.1 only, and writes the settings of the agent that the command noca uses.
+# Everything is made here, in ~/.noca-run (mode 700): a self-signed certificate for the services, a random token that the
+# agent shows them, agent.toml and the environment of the services. None of it is printed.
+# The GPU broker and the models can be changed with NOCA_BROKER_URL, NOCA_MODEL (the model that reads the screen and acts)
+# and NOCA_PLANNER_MODEL (the model that plans).
+set -euo pipefail
+
+NOCA=/opt/noca
+RUN="$HOME/.noca-run"
+BROKER="${NOCA_BROKER_URL:-http://gpu-broker.gpu-broker.svc:28005/v1}"
+MODEL="${NOCA_MODEL:-google/gemma-4-26B-A4B-it}"
+PLANNER="${NOCA_PLANNER_MODEL:-GLM-5.3-Flash-Uncensored}"
+
+if ss -ltn | grep -Eq '127\.0\.0\.1:800[012] '; then
+  echo "The NOCA services are already running. To stop them: $NOCA/controllers/stop.sh"
+  exit 0
+fi
+
+umask 077
+mkdir -p "$RUN"
+chmod 700 "$RUN"
+
+if [ ! -s "$RUN/tls.crt" ] || [ ! -s "$RUN/tls.key" ]; then
+  openssl req -x509 -newkey rsa:2048 -nodes -days 365 -subj "/CN=localhost" \
+    -addext "subjectAltName=IP:127.0.0.1,DNS:localhost" -addext "basicConstraints=critical,CA:TRUE" \
+    -keyout "$RUN/tls.key" -out "$RUN/tls.crt" >/dev/null 2>&1
+fi
+if [ ! -s "$RUN/service-token" ]; then
+  openssl rand -hex 32 | tr -d '\n' > "$RUN/service-token"
+fi
+
+# The agent: the services of this desktop, a model that plans and a model that reads the screen and acts. The settings of
+# each model follow the examples of NOCA for the same families (agent/examples/models).
+cat > "$RUN/agent.toml" <<TOML
+[models.default]
+model = "$MODEL"
+base_url = "$BROKER"
+constrained_planner_schema = true
+repair_json_arguments = true
+coordinate_scale = 1000
+
+[models.planner]
+model = "$PLANNER"
+base_url = "$BROKER"
+constrained_planner_schema = true
+repair_json_arguments = true
+omit_tool_patterns = true
+
+[services]
+base_host = "127.0.0.1"
+ca_file = "$RUN/tls.crt"
+TOML
+
+# The services run under kubectl exec as well as in a terminal of the desktop: take the display and the session bus of the
+# desktop (the bus carries the accessibility tree) from the MATE session when they are not set.
+if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ]; then
+  pid="$(pgrep -u "$(id -u)" -x mate-session | head -1 || true)"
+  if [ -n "$pid" ]; then
+    DBUS_SESSION_BUS_ADDRESS="$(tr '\0' '\n' < "/proc/$pid/environ" | sed -n 's/^DBUS_SESSION_BUS_ADDRESS=//p' | head -1)"
+  fi
+fi
+
+# start.sh reads controllers/.env, a link to this file.
+cat > "$RUN/config.env" <<ENV
+DISPLAY=${DISPLAY:-:1}
+DBUS_SESSION_BUS_ADDRESS=${DBUS_SESSION_BUS_ADDRESS:-}
+NOCA_SERVICE_TLS_CERT_FILE=$RUN/tls.crt
+NOCA_SERVICE_TLS_KEY_FILE=$RUN/tls.key
+NOCA_SERVICE_AUTH_TOKEN_FILE=$RUN/service-token
+COMPUTER_INTERACTION_HOST=127.0.0.1
+TERMINAL_HOST=127.0.0.1
+TERMINAL_USE_RELOAD=0
+PLAYWRIGHT_BROWSERS_PATH=$NOCA/ms-playwright
+ENV
+
+cd "$NOCA/controllers"
+NOCA_START_MODE=background ./start.sh
+echo
+echo "Ask the agent with:  noca run --task-id <name> --mode sequential --query \"<what to do>\""

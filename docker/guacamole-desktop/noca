@@ -1,0 +1,11 @@
+#!/bin/bash
+# Runs the NOCA agent with the settings that noca-start wrote. The token for the services is passed in the environment.
+set -euo pipefail
+RUN="$HOME/.noca-run"
+if [ ! -s "$RUN/agent.toml" ] || [ ! -s "$RUN/service-token" ]; then
+  echo "Run noca-start first." >&2
+  exit 1
+fi
+NOCA_AGENT_SERVICES__AUTH_TOKEN="$(cat "$RUN/service-token")"
+export NOCA_AGENT_SERVICES__AUTH_TOKEN
+exec /opt/noca/agent/.venv/bin/noca-agent --config "$RUN/agent.toml" "$@"
