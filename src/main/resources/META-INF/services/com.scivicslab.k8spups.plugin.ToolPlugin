@@ -16,6 +16,7 @@ com.scivicslab.k8spups.plugin.Exdb2Plugin
 com.scivicslab.k8spups.plugin.EnglishToolkitPlugin
 com.scivicslab.k8spups.plugin.GalaxyPlugin
 com.scivicslab.k8spups.plugin.FedoraDesktopPlugin
+com.scivicslab.k8spups.plugin.AntigravityPlugin
 com.scivicslab.k8spups.plugin.DebianDesktopPlugin
 com.scivicslab.k8spups.plugin.HtmlSaurusPlugin
 com.scivicslab.k8spups.plugin.SlurmClusterPlugin

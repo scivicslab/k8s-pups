@@ -51,6 +51,7 @@ class UseRulesTest {
         assertTrue(UseRules.webSocketIsUse("guacamole", "5.mouse,3.512,3.384,1.1;", null));
         assertTrue(UseRules.webSocketIsUse("guacamole", "3.key,5.65307,1.1;", null));
         assertTrue(UseRules.webSocketIsUse("fedora-desktop", "9.clipboard,1.0,10.text/plain;", null));
+        assertTrue(UseRules.webSocketIsUse("antigravity", "5.mouse,3.512,3.384,1.1;", null));
         assertEquals("sync", UseRules.guacamoleOpcode("4.sync,11.18816529009;"));
         assertEquals("", UseRules.guacamoleOpcode("0.,4.ping,13.1793924279382;"));
     }

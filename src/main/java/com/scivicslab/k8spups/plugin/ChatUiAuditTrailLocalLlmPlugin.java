@@ -28,7 +28,7 @@ public class ChatUiAuditTrailLocalLlmPlugin implements ToolPlugin {
 
     @Override
     public String displayName() {
-        return "AI Agent (Local LLM)";
+        return "quarkus-chat-ui";
     }
 
     @Override

@@ -48,7 +48,7 @@ final class UseRules {
     private static final Set<String> GUACAMOLE_USER_OPCODES = Set.of("key", "mouse", "touch", "clipboard", "size");
 
     /** The desktop tools, whose screen is Guacamole over a WebSocket. */
-    private static final Set<String> DESKTOPS = Set.of("guacamole", "fedora-desktop", "debian-desktop", "kali-desktop");
+    private static final Set<String> DESKTOPS = Set.of("guacamole", "fedora-desktop", "debian-desktop", "kali-desktop", "antigravity");
 
     private static List<Background> backgroundOf(String tool) {
         if (tool == null) return List.of();

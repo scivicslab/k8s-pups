@@ -17,10 +17,10 @@ class ToolCardOrderTest {
 
     @Test
     void cardsAreInAlphabeticalOrderWhateverTheCase() {
-        var shuffled = List.of("Terminal", "code editor", "AI Chat", "Documents", "Jupyter Lab", "File Browser", "galaxy", "AI Agent (Local LLM)",
-            "Remote Desktop (Ubuntu MATE 24.04)", "Storage Settings", "Jupyter AI");
-        assertEquals(List.of("AI Agent (Local LLM)", "AI Chat", "code editor", "Documents", "File Browser", "galaxy", "Jupyter AI", "Jupyter Lab",
-            "Remote Desktop (Ubuntu MATE 24.04)", "Storage Settings", "Terminal"), inRankOrder(shuffled));
+        var shuffled = List.of("Terminal", "code editor", "AI Chat", "Documents", "Jupyter Lab", "File Browser", "galaxy", "quarkus-chat-ui",
+            "Remote Desktop (Ubuntu MATE 24.04)", "Storage Settings", "Jupyter AI", "Antigravity");
+        assertEquals(List.of("AI Chat", "Antigravity", "code editor", "Documents", "File Browser", "galaxy", "Jupyter AI", "Jupyter Lab",
+            "quarkus-chat-ui", "Remote Desktop (Ubuntu MATE 24.04)", "Storage Settings", "Terminal"), inRankOrder(shuffled));
     }
 
     @Test
