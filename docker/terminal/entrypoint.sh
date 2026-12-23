@@ -60,6 +60,21 @@ if [ -n "${HERMES_BASE_URL:-}" ]; then
     }
   }' > "$OPENCODE_CONFIG"
 fi
+# The settings of Freehand: the GPU broker as an OpenAI-compatible Chat Completions service without a key, the model of
+# Hermes Agent as the default, and the context window of every model that the broker reports (max_model_len), so that
+# Freehand shows the model how full its context is. Written at every start for the same reason as above; FREEHAND_HOME
+# (passed on to the shell of ttyd) also holds its sessions, and the user's own ~/.freehand is left alone. The model
+# catalog (models.dev) is switched off.
+export FREEHAND_HOME=/home/pod-user/.freehand-run
+mkdir -p -m 700 "$FREEHAND_HOME"
+if [ -n "${HERMES_BASE_URL:-}" ]; then
+  FREEHAND_LIMITS=$(curl -fsS --max-time 5 "$HERMES_BASE_URL/models" 2>/dev/null \
+    | jq -c '[.data[]? | select(.max_model_len != null) | {key: .id, value: {context_window: .max_model_len}}] | from_entries' 2>/dev/null)
+  [ -n "$FREEHAND_LIMITS" ] || FREEHAND_LIMITS='{}'
+  jq -n --arg url "$HERMES_BASE_URL" --arg model "${HERMES_MODEL:-}" --argjson opts "$FREEHAND_LIMITS" \
+    '{provider: "openai-chat", api_base: $url, model: $model, auth: "none", model_catalog_url: null, model_options: $opts}' \
+    > "$FREEHAND_HOME/config.json"
+fi
 cp /etc/motd-terminal /tmp/motd 2>/dev/null
 # rendererType=dom draws the text as page elements, so that it can be selected, searched and read by a test.
 exec ttyd -W -p 8080 -t rendererType=dom -t disableLeaveAlert=true -t fontSize=15 \

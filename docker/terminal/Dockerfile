@@ -30,6 +30,14 @@ RUN curl -fsSL https://opencode.ai/v2/install | bash -s -- --version ${OPENCODE_
  && chmod -R a+rwX /home/pod-user
 ENV PATH=/home/pod-user/.opencode/bin:${PATH}
 
+# Freehand (Microsoft, PyPI freehand-ai, MIT), the agent that gives the model one bash tool, installed as the user 1000 with
+# uv on the Python 3.12 of Ubuntu and pinned to one version. entrypoint.sh writes its settings to FREEHAND_HOME.
+ARG FREEHAND_VERSION=0.1.6
+RUN curl -LsSf https://astral.sh/uv/install.sh | env UV_NO_MODIFY_PATH=1 sh \
+ && /home/pod-user/.local/bin/uv tool install --no-cache --python /usr/bin/python3 freehand-ai==${FREEHAND_VERSION} \
+ && /home/pod-user/.local/bin/freehand --version | grep -qx "freehand ${FREEHAND_VERSION}" \
+ && chmod -R a+rwX /home/pod-user
+
 COPY entrypoint.sh /usr/local/bin/entrypoint.sh
 COPY motd.txt /etc/motd-terminal
 
