@@ -231,11 +231,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       libnss3 libnspr4 libatk-bridge2.0-0 libatk1.0-0 libatspi2.0-0 libdrm2 libxkbcommon0 libgtk-3-0 libgbm1 libasound2t64 \
       scrot xauth && \
     rm -rf /var/lib/apt/lists/*
-# The browser service binds 0.0.0.0 in its code; other Pods of the namespace can reach this Pod, so it is bound to 127.0.0.1.
+# The browser service binds 0.0.0.0 in its code; other Pods of the namespace can reach this Pod, so every 0.0.0.0 in
+# launcher.py (the bind and its log message) is changed to 127.0.0.1.
 RUN git init -q /opt/noca && \
     git -C /opt/noca fetch -q --depth 1 https://github.com/NVIDIA/NOCA.git ${NOCA_COMMIT} && \
     git -C /opt/noca checkout -q FETCH_HEAD && \
-    sed -i 's/host="0.0.0.0",/host="127.0.0.1",/' /opt/noca/controllers/browser_controller/launcher.py && \
+    sed -i 's/0\.0\.0\.0/127.0.0.1/g' /opt/noca/controllers/browser_controller/launcher.py && \
     grep -q 'host="127.0.0.1",' /opt/noca/controllers/browser_controller/launcher.py && \
     ! grep -q '0\.0\.0\.0' /opt/noca/controllers/browser_controller/launcher.py && \
     mkdir -p /opt/noca/controllers/logs && \
