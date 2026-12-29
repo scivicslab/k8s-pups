@@ -8,7 +8,7 @@ import java.util.Map;
  * Tool plugin for the AI workspace (quarkus-ai-workspace).
  *
  * One Pod = one AI workspace. The Pod bundles all tool JARs
- * (mcp-gateway, chat-ui, html-saurus, turing-workflow-editor)
+ * (chat-ui, html-saurus, turing-workflow-editor)
  * and manages them as child processes via the portal itself.
  *
  * Multi-user / multi-workspace management is k8s-pups' responsibility.
@@ -28,7 +28,7 @@ public class AiWorkspacePlugin implements ToolPlugin {
 
     @Override
     public String description() {
-        return "Integrated AI workspace: chat UI, MCP gateway, document viewer, and workflow editor.";
+        return "Integrated AI workspace: chat UI, document viewer, and workflow editor.";
     }
 
     @Override

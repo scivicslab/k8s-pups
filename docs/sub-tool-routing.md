@@ -3,7 +3,7 @@
 ## 概要
 
 `quarkus-ai-workspace` のようなマルチプロセスツールは、Pod 内で複数のサブツール
-（chat-ui、MCP Gateway、Workflow Editor 等）を子プロセスとして起動する。
+（chat-ui、html-saurus、Workflow Editor 等）を子プロセスとして起動する。
 各サブツールはポッド内部の `localhost:{port}` で待ち受けるが、ブラウザからは
 直接アクセスできない。
 
